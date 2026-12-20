@@ -1,0 +1,42 @@
+{
+  "uninterrupted": {
+    "run_dir": "/Users/mendeza/121724-dsh-env-test/grpo-qwen3/runs/verified_run",
+    "final_checkpoint_path": "/Users/mendeza/121724-dsh-env-test/grpo-qwen3/runs/verified_run/checkpoints/step_000002",
+    "artifacts": {
+      "policy_sha256": "6ec686d480140e79fd92745dba48da27f57cfd98b5293975a3b831f790485cf5",
+      "optimizer_state_sha256": "0bb29584fbab8f575eb1ccc40590e200b5dce2048f8108dd8d427462333e6058",
+      "policy_bytes": 1192135096,
+      "optimizer_state_bytes": 7152894075
+    },
+    "optimizer_steps": 2
+  },
+  "resumed": {
+    "run_dir": "/Users/mendeza/121724-dsh-env-test/grpo-qwen3/runs/verified_resume",
+    "final_checkpoint_path": "/Users/mendeza/121724-dsh-env-test/grpo-qwen3/runs/verified_resume/checkpoints/step_000002",
+    "resumed_from": "runs/verified_run/checkpoints/step_000001",
+    "artifacts": {
+      "policy_sha256": "6ec686d480140e79fd92745dba48da27f57cfd98b5293975a3b831f790485cf5",
+      "optimizer_state_sha256": "0bb29584fbab8f575eb1ccc40590e200b5dce2048f8108dd8d427462333e6058",
+      "policy_bytes": 1192135096,
+      "optimizer_state_bytes": 7152894075
+    },
+    "optimizer_steps": 2
+  },
+  "checks": {
+    "policy_weights_byte_identical": true,
+    "optimizer_state_byte_identical": true,
+    "is_final": true,
+    "pending_gradient_accumulation_zero": true,
+    "optimizer_step_matches_state": true,
+    "epoch_complete": true,
+    "trainer_state_cumulative_fields_equal": true,
+    "summary_deterministic_fields_equal": true,
+    "both_weights_finite": true,
+    "both_within_vram_limit": true,
+    "both_final_policy_matches_master": true,
+    "both_resume_start_matches_master": true
+  },
+  "all_checks_passed": true,
+  "failures": []
+}
+ALL CHECKPOINT RESUME VERIFICATION CHECKS PASSED.

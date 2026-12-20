@@ -1,0 +1,17 @@
+{
+  "model_name": "Qwen/Qwen3-0.6B",
+  "train_parquet": "data/gsm8k/train.parquet",
+  "test_parquet": "data/gsm8k/test.parquet",
+  "output_dir": "runs/baseline_eval",
+  "dtype": "bfloat16",
+  "reward_mode": "final_numeric",
+  "eval_enable_thinking": false,
+  "eval_do_sample": true,
+  "eval_temperature": 0.7,
+  "eval_top_p": 0.8,
+  "eval_top_k": 20,
+  "eval_min_p": 0.0,
+  "eval_max_new_tokens": 1024,
+  "eval_batch_size": 16,
+  "eval_seed": 12345
+}

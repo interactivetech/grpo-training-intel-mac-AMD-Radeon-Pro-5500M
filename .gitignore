@@ -1,0 +1,15 @@
+# Local environments and caches
+.venv/
+.uv-cache/
+.matplotlib_cache/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Generated GSM8K Hugging Face cache copies
+data/gsm8k/_hf_cache/
+
+# Large model/optimizer checkpoints (not source artifacts)
+runs/*/checkpoints/
+*.pt
+*.safetensors
