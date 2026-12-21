@@ -1,0 +1,4 @@
+unittest_round2 exit_code=0
+verify_round2 exit_code=0
+smoke_v2_fixed_fp32_b1 exit_code=0
+smoke_v2_fixed_fp16_b1 exit_code=0

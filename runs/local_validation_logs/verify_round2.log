@@ -1,0 +1,188 @@
+The following generation flags are not valid and may be ignored: ['temperature', 'top_p', 'top_k']. Set `TRANSFORMERS_VERBOSITY=info` for more details.
+Environment: {
+  "torch_version": "2.15.0",
+  "torchvision_version": "0.29.2",
+  "transformers_version": "4.57.1",
+  "mps_available": true,
+  "mps_built": true,
+  "mps_core_count": 24,
+  "recommended_max_memory_bytes": 8573157376,
+  "allow_fp16_accumulation": false
+}
+Synthetic inference parity: {
+  "shape_input": [
+    32,
+    1024
+  ],
+  "shape_weight": [
+    3072,
+    1024
+  ],
+  "cpu_mps_max_abs_diff": 0.001953125,
+  "cpu_mps_mean_abs_diff": 4.4331727622193284e-08,
+  "top1_agreement_rows": 32,
+  "rows": 32,
+  "fp32_reference_max_abs_diff_vs_bf16_rounding": 0.00390625
+}
+Synthetic backprop parity: {
+  "loss_cpu": 1.140625,
+  "loss_mps": 1.140625,
+  "grad_w_max_abs_diff": 0.0,
+  "grad_x_max_abs_diff": 0.0,
+  "grad_w_relative_diff": 0.0,
+  "grad_x_relative_diff": 0.0,
+  "grad_w_nonzero": true,
+  "grad_x_nonzero": true,
+  "gradients_finite": true,
+  "gpu_current_mb": 6.372352,
+  "gpu_driver_mb": 42.819584
+}
+OffloadedAdamW formula parity: {
+  "param_shapes": [
+    [
+      64,
+      64
+    ],
+    [
+      32,
+      64
+    ],
+    [
+      32
+    ]
+  ],
+  "grad_norm": 0.7896057460988276,
+  "params_with_grad": 3,
+  "master_fp32_max_diff_vs_cpu_adamw": 0.0,
+  "exp_avg_max_diff_vs_cpu_adamw": 0.0,
+  "exp_avg_sq_max_diff_vs_cpu_adamw": 0.0,
+  "policy_bf16_matches_quantized_master_all_params": true,
+  "changed_params": 3,
+  "changed_elements": 6176,
+  "optimizer_step_count": 1,
+  "gpu_current_mb": 6.39744,
+  "gpu_driver_mb": 42.819584
+}
+Synthetic MLP training: {
+  "losses": [
+    0.8671875,
+    0.8515625,
+    0.83984375,
+    0.82421875,
+    0.8125
+  ],
+  "grad_norms": [
+    0.7815567189372303,
+    0.7694416701997688,
+    0.7556472525029605,
+    0.7483438264715183,
+    0.7321684233508132
+  ],
+  "initial_loss": 0.8671875,
+  "final_loss": 0.8125,
+  "loss_decrease": 0.0546875,
+  "optimizer_steps": 5,
+  "trainable_params": 4,
+  "final_master_finite": true,
+  "final_policy_finite": true,
+  "policy_bf16_matches_quantized_master_all_params": true,
+  "changed_params": 4,
+  "changed_elements": 808,
+  "gpu_current_mb": 6.400512,
+  "gpu_driver_mb": 51.359744
+}
+Qwen3 inference parity: {
+  "prompt_tokens": 35,
+  "cpu_bf16_forward_time_s": 5.473416221037041,
+  "move_to_mps_time_s": 2.8435527159599587,
+  "mps_bf16_forward_time_s": 4.450882235018071,
+  "cpu_logits_max_abs": 24.375,
+  "logits_max_abs_diff": 0.875,
+  "logits_mean_abs_diff": 0.08017745614051819,
+  "logits_cosine_similarity": 0.9995945350664424,
+  "cpu_top1_token_id": 17,
+  "mps_top1_token_id": 17,
+  "top1_same": true,
+  "cpu_top5_token_ids": [
+    17,
+    10061,
+    8304,
+    334,
+    6025
+  ],
+  "mps_top5_token_ids": [
+    17,
+    10061,
+    8304,
+    334,
+    5338
+  ],
+  "top5_overlap": 4,
+  "gpu_current_mb": 1217.376,
+  "gpu_driver_mb": 1262.317568
+}
+Qwen3 MPS generation: {
+  "max_new_tokens": 64,
+  "generated_tokens": 12,
+  "generation_time_s": 4.660206320986617,
+  "tokens_per_s": 2.574993288593168,
+  "response_text": "2 + 2 = 4\n\n#### 4",
+  "response_nonempty": true,
+  "gpu_current_mb": 1217.37728,
+  "gpu_driver_mb": 1271.246848
+}
+Reward rule unit tests passed: True
+Qwen3 gradient checkpointing backward + parameter update: {
+  "train_row_index": 0,
+  "ground_truth": "72",
+  "sampling_settings": {
+    "policy": "legacy",
+    "enable_thinking": false,
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "top_k": 20,
+    "max_new_tokens": 512
+  },
+  "response_tokens": 100,
+  "found_eos": true,
+  "truncated": false,
+  "generation_time_s": 9.84633411699906,
+  "completion_chars": 266,
+  "extracted_answer": "72",
+  "rule_reward": 1.0,
+  "advantage_sign_used": 1.0,
+  "gradient_checkpointing_enabled": true,
+  "gradient_checkpointing_use_reentrant": false,
+  "params_with_grad": 310,
+  "grad_norm_raw": 3.8942481019332393,
+  "clip_coef": 0.25678898052317434,
+  "grad_norm_clipped": 0.9999999999997432,
+  "gradient_finite": true,
+  "gradient_nonzero": true,
+  "loss_measurement_mode": "eval_before_and_after",
+  "loss_unscaled_training_backward": 0.15201151371002197,
+  "loss_unscaled_before_update": 0.15166515111923218,
+  "loss_unscaled_after_update": 0.14820748567581177,
+  "loss_decrease_after_update": 0.00345766544342041,
+  "optimizer_step_count": 1,
+  "optimizer_init_time_s": null,
+  "optimizer_update_time_s": 24.930239848967176,
+  "optimizer_state_ram_bytes": 7152599040,
+  "trainable_params": 310,
+  "trainable_numel": 596049920,
+  "initial_master_finite": true,
+  "initial_policy_finite": true,
+  "initial_policy_matches_quantized_master": true,
+  "final_master_finite": true,
+  "final_policy_finite": true,
+  "final_policy_matches_quantized_master_all_params": true,
+  "changed_params": 247,
+  "changed_quantized_elements": 7167090,
+  "post_update_forward_time_s": 0.24287548201391473,
+  "gpu_current_mb": 1217.378816,
+  "gpu_driver_mb": 3669.004288,
+  "gpu_recommended_max_mb": 8573.157376,
+  "ram_percent": 67.8
+}
+Verification results saved to /Users/mendeza/121724-dsh-env-test/grpo-qwen3/verify_mps_results.json
+ALL MPS VERIFICATION CHECKS PASSED.
