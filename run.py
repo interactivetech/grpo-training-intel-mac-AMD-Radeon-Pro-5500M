@@ -15,10 +15,9 @@ Examples:
 
 import argparse
 import os
+import json
 
 from grpo_qwen3.config import load_config, validate_config
-from grpo_qwen3.evaluator import evaluate
-from grpo_qwen3.trainer import train
 
 
 def build_parser():
@@ -33,6 +32,27 @@ def build_parser():
     eval_p.add_argument("--output-dir", default=None)
     eval_p.add_argument("--eval-batch-size", type=int, default=None)
     eval_p.add_argument("--eval-max-new-tokens", type=int, default=None)
+    eval_p.add_argument("--greedy", action="store_true")
+    eval_p.add_argument("--seeds", type=int, nargs="+")
+    eval_p.add_argument("--split", choices=["test", "validation"])
+    eval_p.add_argument("--max-examples", type=int)
+    eval_p.add_argument("--reward-mode")
+    eval_p.add_argument("--dtype", choices=["float32", "float16", "bfloat16"])
+
+    regrade_p = sub.add_parser("regrade", help="Regrade saved JSONL predictions without a model")
+    regrade_p.add_argument("--predictions", required=True)
+    regrade_p.add_argument("--output-dir", required=True)
+    regrade_p.add_argument("--reward-mode", default="final_numeric")
+
+    diagnostic_p = sub.add_parser("diagnose", help="Fixed-completion CPU/MPS precision experiment")
+    diagnostic_p.add_argument("--device", choices=["cpu", "mps"], required=True)
+    diagnostic_p.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], required=True)
+    diagnostic_p.add_argument("--output-dir", required=True)
+    diagnostic_p.add_argument("--reference-dir")
+    diagnostic_p.add_argument("--steps", type=int, default=4)
+    diagnostic_p.add_argument("--lr", type=float, default=1e-6)
+    diagnostic_p.add_argument("--loss-scale", type=float, default=1.0)
+    diagnostic_p.add_argument("--max-response-tokens", type=int, default=64)
 
     train_p = sub.add_parser("train", help="Full-parameter GRPO training")
     train_p.add_argument("--config", required=True)
@@ -41,6 +61,10 @@ def build_parser():
     train_p.add_argument("--epochs", type=int, default=None)
     train_p.add_argument("--max-optimizer-steps", type=int, default=None)
     train_p.add_argument("--lr", type=float, default=None)
+    train_p.add_argument("--dtype", choices=["float32", "float16", "bfloat16"])
+    train_p.add_argument("--generation-batch-size", type=int)
+    train_p.add_argument("--loss-scale", type=float)
+    train_p.add_argument("--gradient-accumulation-dtype", choices=["policy", "float32_cpu"])
 
     return parser
 
@@ -54,9 +78,32 @@ def main():
         verify_mps.main()
         return
 
+    if args.command == "regrade":
+        from grpo_qwen3.regrade import regrade
+        print(json.dumps(regrade(args.predictions, args.output_dir, args.reward_mode), indent=2))
+        return
+    if args.command == "diagnose":
+        from grpo_qwen3.diagnostics import diagnose
+        diagnose(args)
+        return
+
     cfg = load_config(args.config)
 
     if args.command == "evaluate":
+        from grpo_qwen3.evaluator import evaluate
+        if args.greedy:
+            cfg.eval_do_sample = False
+            cfg.eval_seeds = None
+        if args.seeds is not None:
+            cfg.eval_seeds = args.seeds
+        if args.split:
+            cfg.eval_split = args.split
+        if args.max_examples is not None:
+            cfg.eval_max_examples = args.max_examples
+        if args.reward_mode:
+            cfg.reward_mode = args.reward_mode
+        if args.dtype:
+            cfg.dtype = args.dtype
         if args.eval_batch_size is not None:
             cfg.eval_batch_size = args.eval_batch_size
         if args.eval_max_new_tokens is not None:
@@ -66,6 +113,15 @@ def main():
         return
 
     if args.command == "train":
+        from grpo_qwen3.trainer import train
+        if args.dtype:
+            cfg.dtype = args.dtype
+        if args.generation_batch_size is not None:
+            cfg.generation_batch_size = args.generation_batch_size
+        if args.loss_scale is not None:
+            cfg.loss_scale = args.loss_scale
+        if args.gradient_accumulation_dtype:
+            cfg.gradient_accumulation_dtype = args.gradient_accumulation_dtype
         if args.output_dir:
             cfg.output_dir = args.output_dir
             cfg.checkpoint_dir = os.path.join(args.output_dir, "checkpoints")

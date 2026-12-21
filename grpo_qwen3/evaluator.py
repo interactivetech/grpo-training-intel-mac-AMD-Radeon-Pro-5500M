@@ -1,6 +1,8 @@
 """GSM8K pass@1 evaluation on the official 1,319-question test split."""
 
 import json
+from dataclasses import replace
+from statistics import mean, stdev
 import math
 import os
 import time
@@ -19,7 +21,8 @@ from .common import (
     prompt_to_ids,
     system_memory_stats,
 )
-from .reward import extract_final_answer, reward_score
+from .reward import extract_final_answer, reward_score, score_completion
+from .data_split import validation_indices, training_indices
 
 
 def _eval_settings_dict(cfg):
@@ -35,11 +38,35 @@ def _eval_settings_dict(cfg):
         "batch_size": cfg.eval_batch_size,
         "seed": cfg.eval_seed,
         "reward_mode": cfg.reward_mode,
+        "split": cfg.eval_split,
+        "max_examples": cfg.eval_max_examples,
     }
 
 
 def evaluate(cfg, model_path=None, output_dir=None, verbose=True):
-    """Evaluate model on all 1,319 GSM8K test examples with fixed settings."""
+    """Evaluate one or several fixed seeds; never mix test and validation."""
+    seeds = cfg.eval_seeds or [cfg.eval_seed]
+    if not cfg.eval_do_sample and len(seeds) > 1:
+        raise ValueError("Greedy evaluation needs only one seed.")
+    if len(seeds) == 1:
+        return _evaluate_one(replace(cfg, eval_seed=seeds[0]), model_path, output_dir, verbose)
+    root = output_dir or cfg.output_dir
+    os.makedirs(root, exist_ok=True)
+    results = []
+    for seed in seeds:
+        results.append(_evaluate_one(replace(cfg, eval_seed=seed), model_path,
+                                    os.path.join(root, f"seed_{seed}"), verbose))
+        torch.mps.empty_cache()
+    scores = [r["pass_at_1"] for r in results]
+    aggregate = {"seeds": seeds, "mean_pass_at_1": mean(scores),
+                 "std_pass_at_1": stdev(scores), "per_seed": results}
+    with open(os.path.join(root, "results.json"), "w") as f:
+        json.dump(aggregate, f, indent=2)
+    return aggregate
+
+
+def _evaluate_one(cfg, model_path=None, output_dir=None, verbose=True):
+    """Evaluate a fixed seed on the requested held-out split."""
     model_path = model_path or cfg.model_path
     output_dir = output_dir or cfg.output_dir
     os.makedirs(output_dir, exist_ok=True)
@@ -48,32 +75,31 @@ def evaluate(cfg, model_path=None, output_dir=None, verbose=True):
     if not torch.backends.mps.is_available():
         raise RuntimeError("MPS backend is not available.")
 
-    test_df = pd.read_parquet(cfg.test_parquet)
-    if len(test_df) != 1319:
-        raise RuntimeError(f"Expected 1319 GSM8K test questions, got {len(test_df)}.")
-    # Hard guard: every evaluation example must be from the test split.
-    for _, row in test_df.iterrows():
-        extra = row["extra_info"]
-        split = extra.get("split") if isinstance(extra, dict) else extra["split"]
-        if split != "test":
-            raise RuntimeError(f"Evaluation row is not from the test split: split={split}")
     train_df = pd.read_parquet(cfg.train_parquet)
-    # GSM8K train and test each number their rows from 0 independently, so
-    # numeric extra_info indices overlap across splits by coincidence. Check
-    # separation by raw question text instead.
-    train_questions = set()
-    for _, row in train_df.iterrows():
-        extra = row["extra_info"]
-        train_questions.add(str(extra["question"]))
+    if len(train_df) != 7473 or any(row["split"] != "train" for row in train_df["extra_info"]):
+        raise RuntimeError("Expected official 7473-row GSM8K training data.")
+    if cfg.eval_split == "validation":
+        held_out = validation_indices(len(train_df), cfg.validation_size, cfg.validation_seed)
+        selected = training_indices(len(train_df), cfg.validation_size, cfg.validation_seed,
+                                    cfg.seed, cfg.train_indices, cfg.max_train_examples)
+        test_df = train_df.iloc[held_out].reset_index(drop=True)
+        train_questions = {str(train_df.iloc[i]["extra_info"]["question"]) for i in selected}
+        expected = "train"
+    else:
+        test_df = pd.read_parquet(cfg.test_parquet)
+        if len(test_df) != 1319:
+            raise RuntimeError(f"Expected 1319 GSM8K test questions, got {len(test_df)}.")
+        train_questions = {str(extra["question"]) for extra in train_df["extra_info"]}
+        expected = "test"
     test_ids = []
-    for _, row in test_df.iterrows():
-        extra = row["extra_info"]
+    for extra in test_df["extra_info"]:
         idx = int(extra["index"])
-        if str(extra["question"]) in train_questions:
-            raise RuntimeError(
-                f"Test question index {idx} text overlaps with the training split."
-            )
+        if extra["split"] != expected or str(extra["question"]) in train_questions:
+            raise RuntimeError(f"Evaluation row {idx} has wrong split or overlaps training.")
         test_ids.append(idx)
+    if cfg.eval_max_examples is not None:
+        test_df = test_df.iloc[:cfg.eval_max_examples]
+        test_ids = test_ids[:len(test_df)]
 
     tokenizer = load_tokenizer(model_path)
     model = load_model(model_path, cfg.dtype)
@@ -99,6 +125,10 @@ def evaluate(cfg, model_path=None, output_dir=None, verbose=True):
     batch_logs = []
     correct = 0
     strict_correct = 0
+    canonical_correct = 0
+    canonical_count = 0
+    repeated_marker_count = 0
+    legacy_correct = 0
     total_response_tokens = 0
     truncated_count = 0
     no_answer_count = 0
@@ -199,13 +229,19 @@ def evaluate(cfg, model_path=None, output_dir=None, verbose=True):
             response_ids = resp[:trunc_idx]
             completion = tokenizer.decode(response_ids, skip_special_tokens=True)
             gt = ground_truths[i]
-            pred = extract_final_answer(completion, mode=cfg.reward_mode)
-            reward = reward_score(completion, gt, mode=cfg.reward_mode)
+            is_truncated = (not found_eos) and len(resp) >= cfg.eval_max_new_tokens
+            parsed = score_completion(completion, gt, mode=cfg.reward_mode,
+                                      found_eos=found_eos, truncated=is_truncated)
+            pred = parsed["extracted_answer"]
+            reward = parsed["reward"]
             strict_reward = reward_score(completion, gt, mode="strict_after_hash")
+            canonical_correct += int(parsed["correct"] and parsed["canonical_format"])
+            canonical_count += int(parsed["canonical_format"])
+            repeated_marker_count += int(parsed["marker_count"] > 1)
+            legacy_correct += int(reward_score(completion, gt, mode="legacy_final_numeric"))
             batch_correct += int(reward)
             batch_strict += int(strict_reward)
             batch_tokens += len(response_ids)
-            is_truncated = (not found_eos) and len(resp) >= cfg.eval_max_new_tokens
             if is_truncated:
                 batch_truncated += 1
             if pred is None:
@@ -215,7 +251,11 @@ def evaluate(cfg, model_path=None, output_dir=None, verbose=True):
                     "batch_index": batch_idx,
                     "position_in_batch": i,
                     "test_index": test_ids[start + i],
-                    "split": "test",
+                    "split": cfg.eval_split,
+                    "source_split": expected,
+                    "seed": cfg.eval_seed,
+                    "canonical_format": parsed["canonical_format"],
+                    "marker_count": parsed["marker_count"],
                     "ground_truth": gt,
                     "prompt": prompt_contents[i],
                     "completion": completion,
@@ -269,7 +309,12 @@ def evaluate(cfg, model_path=None, output_dir=None, verbose=True):
     results = {
         "model_path": model_path,
         "test_size": n,
-        "test_split": "test",
+        "test_split": cfg.eval_split,
+        "canonical_format_count": canonical_count,
+        "canonical_correct": canonical_correct,
+        "repeated_marker_count": repeated_marker_count,
+        "legacy_final_numeric_correct": legacy_correct,
+        "legacy_final_numeric_pass_at_1": legacy_correct / n,
         "pass_at_1": pass_at_1,
         "pass_at_1_percent": pass_at_1 * 100.0,
         "correct": correct,
@@ -306,7 +351,7 @@ def evaluate(cfg, model_path=None, output_dir=None, verbose=True):
 
     if verbose:
         print(
-            f"GSM8K test pass@1 (final-answer numeric rule): "
+            f"GSM8K {cfg.eval_split} pass@1 ({cfg.reward_mode}): "
             f"{correct}/{n} = {pass_at_1:.4f} ({pass_at_1 * 100:.2f}%)"
         )
         print(

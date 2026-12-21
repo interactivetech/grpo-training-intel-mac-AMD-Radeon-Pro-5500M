@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field, fields
 from typing import Optional, List, Dict
 import json
+import math
 import os
 
 
@@ -26,16 +27,18 @@ class GRPOConfig:
     gradient_checkpointing: bool = True
     gradient_checkpointing_use_reentrant: bool = False
     microbatch_size: int = 1
+    generation_batch_size: int = 1
     group_size: int = 4
     gradient_accumulation_steps: int = 4
     train_enable_thinking: bool = False
 
-    # Training sampling settings (official Qwen3 non-thinking guidance by default)
+    # Full-support sampling matches scoring; legacy settings are explicit.
     train_max_new_tokens: int = 512
     train_do_sample: bool = True
-    train_temperature: float = 0.7
-    train_top_p: float = 0.8
-    train_top_k: int = 20
+    train_temperature: float = 1.0
+    train_top_p: float = 1.0
+    train_top_k: int = 0
+    train_sampling_policy: str = "matched"
     train_min_p: float = 0.0
     train_repetition_penalty: Optional[float] = None
 
@@ -44,10 +47,19 @@ class GRPOConfig:
     max_train_examples: Optional[int] = None
     train_indices: Optional[List[int]] = None
     shuffle_train: bool = True
+    validation_size: int = 0
+    validation_seed: int = 2026
     max_optimizer_steps: Optional[int] = None
 
     # Reward and GRPO objective
     reward_mode: str = "final_numeric"
+    format_bonus: float = 0.0
+    require_eos_for_reward: bool = False
+    mask_truncated_completions: bool = False
+    loss_type: str = "grpo"
+    policy_iterations: int = 1
+    clip_epsilon: float = 0.2
+    reference_device: str = "mps"
     advantage_normalize: bool = True
     advantage_std_unbiased: bool = True
     advantage_eps: float = 1e-4
@@ -60,10 +72,16 @@ class GRPOConfig:
     optimizer_weight_decay: float = 0.0
     optimizer_chunk_size: int = 1_000_000
     grad_clip: Optional[float] = 1.0
+    gradient_accumulation_dtype: str = "policy"
+    loss_scale: float = 1.0
+    cpu_threads: Optional[int] = None
+    optimizer_cpu_quantize: bool = True
+    optimizer_update_diagnostics: bool = False
 
     # Logging and checkpointing
     checkpoint_every_steps: int = 50
     keep_checkpoints: int = 2
+    model_checkpoint_every_steps: int = 0
     log_every_steps: int = 1
 
     # Evaluation settings (identical before and after training)
@@ -77,6 +95,9 @@ class GRPOConfig:
     eval_max_new_tokens: int = 768
     eval_batch_size: int = 32
     eval_seed: int = 12345
+    eval_seeds: Optional[List[int]] = None
+    eval_split: str = "test"
+    eval_max_examples: Optional[int] = None
 
 
 DTYPE_MAP = {
@@ -121,8 +142,10 @@ def validate_config(cfg):
         )
     if cfg.microbatch_size != 1:
         raise ValueError("microbatch_size must be 1 for sequential GRPO completions.")
-    if cfg.group_size < 1:
-        raise ValueError("group_size must be >= 1.")
+    if cfg.group_size < 2:
+        raise ValueError("group_size must be >= 2 for group-relative advantages.")
+    if not 1 <= cfg.generation_batch_size <= cfg.group_size:
+        raise ValueError("generation_batch_size must be between 1 and group_size.")
     if cfg.gradient_accumulation_steps < 1:
         raise ValueError("gradient_accumulation_steps must be >= 1.")
     if cfg.gradient_accumulation_steps % cfg.group_size != 0:
@@ -153,7 +176,7 @@ def validate_config(cfg):
         raise ValueError("log_every_steps must be > 0.")
     if cfg.gradient_accumulation_steps > cfg.group_size * 1000:
         raise ValueError("gradient_accumulation_steps is unreasonably large.")
-    if cfg.reward_mode not in {"final_numeric", "numeric_after_hash", "strict_after_hash", "boxed_fallback"}:
+    if cfg.reward_mode not in {"final_numeric", "numeric_after_hash", "strict_after_hash", "boxed_fallback", "canonical", "legacy_final_numeric", "legacy_strict_after_hash", "legacy_numeric_after_hash", "legacy_boxed_fallback"}:
         raise ValueError(f"Unknown reward_mode: {cfg.reward_mode}")
     if cfg.eval_batch_size < 1:
         raise ValueError("eval_batch_size must be >= 1.")
@@ -165,6 +188,43 @@ def validate_config(cfg):
     if cfg.eval_do_sample:
         if cfg.eval_temperature <= 0:
             raise ValueError("eval_temperature must be > 0 when sampling.")
+    if cfg.train_sampling_policy not in {"matched", "legacy"}:
+        raise ValueError("train_sampling_policy must be matched or legacy.")
+    if not cfg.train_do_sample:
+        raise ValueError("GRPO requires stochastic training rollouts.")
+    if cfg.train_sampling_policy == "matched" and (
+        cfg.train_top_k != 0 or cfg.train_top_p != 1.0 or cfg.train_min_p != 0.0
+        or cfg.train_repetition_penalty not in (None, 1.0)
+    ):
+        raise ValueError("Matched training requires full support: top_k=0, top_p=1, min_p=0, repetition_penalty=1.")
+    if cfg.loss_type not in {"grpo", "dr_grpo", "dapo"}:
+        raise ValueError("loss_type must be grpo, dr_grpo or dapo.")
+    if cfg.policy_iterations < 1 or (cfg.policy_iterations > 1 and cfg.train_sampling_policy != "matched"):
+        raise ValueError("Multiple policy iterations require matched rollouts.")
+    if not 0 < cfg.clip_epsilon < 1:
+        raise ValueError("clip_epsilon must be in (0, 1).")
+    if not 0 <= cfg.format_bonus <= 1:
+        raise ValueError("format_bonus must be in [0, 1].")
+    if cfg.reference_device not in {"cpu", "mps"}:
+        raise ValueError("reference_device must be cpu or mps.")
+    if cfg.gradient_accumulation_dtype not in {"policy", "float32_cpu"}:
+        raise ValueError("gradient_accumulation_dtype must be policy or float32_cpu.")
+    if cfg.loss_scale < 1 or not math.isfinite(cfg.loss_scale):
+        raise ValueError("loss_scale must be finite and >= 1.")
+    if cfg.cpu_threads is not None and cfg.cpu_threads < 1:
+        raise ValueError("cpu_threads must be positive.")
+    if cfg.model_checkpoint_every_steps < 0:
+        raise ValueError("model_checkpoint_every_steps cannot be negative.")
+    if not 0 <= cfg.validation_size < 7473:
+        raise ValueError("validation_size must be in [0, 7473).")
+    if cfg.eval_split not in {"test", "validation"} or (cfg.eval_split == "validation" and not cfg.validation_size):
+        raise ValueError("validation evaluation requires validation_size > 0.")
+    if cfg.eval_max_examples is not None and cfg.eval_max_examples < 1:
+        raise ValueError("eval_max_examples must be positive.")
+    if cfg.eval_seeds is not None and (not cfg.eval_seeds or len(set(cfg.eval_seeds)) != len(cfg.eval_seeds)):
+        raise ValueError("eval_seeds must be a nonempty list of unique seeds.")
+    if cfg.optimizer_chunk_size <= 0 or cfg.optimizer_eps <= 0:
+        raise ValueError("optimizer_chunk_size and optimizer_eps must be positive.")
     if cfg.kl_coef < 0:
         raise ValueError("kl_coef must be >= 0.")
     cfg.checkpoint_dir = cfg.checkpoint_dir or os.path.join(cfg.output_dir, "checkpoints")
