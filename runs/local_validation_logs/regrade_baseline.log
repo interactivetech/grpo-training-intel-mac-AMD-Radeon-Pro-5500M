@@ -1,0 +1,15 @@
+{
+  "source": "runs/baseline_eval/predictions.jsonl",
+  "reward_mode": "final_numeric",
+  "test_size": 1319,
+  "correct": 762,
+  "original_correct": 761,
+  "gained": 1,
+  "lost": 0,
+  "pass_at_1": 0.577710386656558,
+  "no_answer_count": 16,
+  "canonical_format_count": 113,
+  "canonical_correct": 69,
+  "repeated_marker_count": 21,
+  "legacy_final_numeric_correct": 761
+}

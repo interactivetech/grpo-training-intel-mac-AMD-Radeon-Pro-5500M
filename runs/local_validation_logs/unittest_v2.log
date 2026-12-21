@@ -1,0 +1,19 @@
+test_all_configs_load (test_config_and_objective.ConfigTests.test_all_configs_load) ... ok
+test_matched_distribution (test_config_and_objective.ConfigTests.test_matched_distribution) ... ok
+test_partial_and_masked_windows (test_config_and_objective.ConfigTests.test_partial_and_masked_windows) ... ok
+test_validation_disjoint (test_config_and_objective.ConfigTests.test_validation_disjoint) ... ok
+test_advantages (test_reward.RewardTests.test_advantages) ... ok
+test_ambiguity (test_reward.RewardTests.test_ambiguity) ... ok
+test_correctness_format_and_eos_separate (test_reward.RewardTests.test_correctness_format_and_eos_separate) ... ok
+test_offline_regrade_preserves_original (test_reward.RewardTests.test_offline_regrade_preserves_original) ... ok
+test_real_regressions (test_reward.RewardTests.test_real_regressions) ... ok
+test_strict_anchor_legacy (test_reward.RewardTests.test_strict_anchor_legacy) ... ok
+test_actually_sampled_logps (test_torch.TorchTests.test_actually_sampled_logps) ... ok
+test_clipped_surrogate (test_torch.TorchTests.test_clipped_surrogate) ... ok
+test_optimizer_matches_fp32_adamw (test_torch.TorchTests.test_optimizer_matches_fp32_adamw) ... ok
+test_response_alignment (test_torch.TorchTests.test_response_alignment) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 12.347s
+
+OK

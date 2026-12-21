@@ -1,0 +1,5 @@
+diag_cpu exit_code=0
+diag_bf16 exit_code=0
+diag_fp16 exit_code=0
+diag_fp32 exit_code=0
+diag_bf16_no_custom_gemm exit_code=0

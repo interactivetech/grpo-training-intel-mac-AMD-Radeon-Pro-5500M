@@ -1,0 +1,51 @@
+{
+  "notes": "Stage-6 replica with full diagnostics",
+  "cfg_defaults_that_differ_from_main": {
+    "train_sampling_policy": "matched",
+    "train_temperature": 0.7,
+    "loss_type": "grpo"
+  },
+  "model_load_s": 5.1998100519995205,
+  "ground_truth": "72",
+  "prompt_tokens": 66,
+  "generation_time_s": 21.480223036021926,
+  "found_eos": true,
+  "response_tokens": 100,
+  "response_text": "Natalia sold **48 clips** in April. Then, she sold half as many in May. Half of 48 is:\n\n$$\n\\frac{48}{2} = 24\n$$\n\nSo, Natalia sold **24 clips** in May.\n\nNow, the total number of clips she sold in April and May is:\n\n$$\n48 + 24 = 72\n$$\n\n#### Final Answer: **72** clips.",
+  "new_parser": {
+    "extracted": "72",
+    "reward": 1.0,
+    "advantage": 1.0
+  },
+  "legacy_parser_comparison": {
+    "extracted": "72",
+    "reward": 1.0
+  },
+  "score1_s": 7.169556194974575,
+  "loss_before_unscaled_new_scorer": 0.11892347037792206,
+  "noise_floor_max_abs_logp_diff": 0.0,
+  "raw_mean_logp_before": -0.11827012896537781,
+  "raw_loss_before_if_no_temp": 0.11827012896537781,
+  "optimizer_step_s": 28.368343401001766,
+  "grad_norm_raw": 4.713332573712292,
+  "clip_coef": 0.21216410774344588,
+  "params_with_grad": 310,
+  "init_policy_matches_master": true,
+  "changed_params": 247,
+  "changed_elements": 7157134,
+  "final_policy_matches_master": true,
+  "loss_after_verify_style_raw": 0.1467893272638321,
+  "mean_logp_after_raw": -0.1467893272638321,
+  "mean_logp_after_temp_scaled": -0.11305353045463562,
+  "loss_decrease_VERIFY_ASSERTION": -0.027865856885910034,
+  "loss_decrease_apples_to_apples_temp": 0.005869939923286438,
+  "loss_decrease_apples_to_apples_raw": -0.028519198298454285,
+  "gpu": {
+    "current_bytes": 1372725248,
+    "driver_bytes": 3658977280,
+    "recommended_max_bytes": 8573157376,
+    "recommended_max_mb": 8573.157376,
+    "current_mb": 1372.725248,
+    "driver_mb": 3658.97728
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "source": "runs/trained_eval/predictions.jsonl",
+  "reward_mode": "final_numeric",
+  "test_size": 1319,
+  "correct": 755,
+  "original_correct": 742,
+  "gained": 17,
+  "lost": 4,
+  "pass_at_1": 0.5724033358605004,
+  "no_answer_count": 47,
+  "canonical_format_count": 0,
+  "canonical_correct": 0,
+  "repeated_marker_count": 858,
+  "legacy_final_numeric_correct": 742
+}
