@@ -1,5 +1,12 @@
 # Full-parameter GRPO on Qwen/Qwen3-0.6B + GSM8K on AMD/MPS
 
+> **v2 stability experiments:** See [the local testing guide](docs/stability_v2.md) for
+> offline regrading, exact rollout log-prob capture, configurable GRPO/Dr. GRPO/DAPO,
+> CPU/MPS precision diagnostics, batched rollouts, and new experiment configs.
+> The original measurements below are historical; they used the legacy parser
+> and sampling settings. New GPU paths require validation on your Mac.
+
+
 This project implements full-parameter GRPO training for Qwen3-0.6B on GSM8K on an Intel MacBook Pro with an AMD Radeon Pro 5500M (8 GB VRAM), using the community [`torch-mps-amd`](https://paperniuk.com/torch-mps-amd/) PyTorch wheels.
 
 ## Hardware and software environment

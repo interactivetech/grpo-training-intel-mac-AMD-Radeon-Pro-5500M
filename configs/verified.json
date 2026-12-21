@@ -21,15 +21,18 @@
   "train_top_k": 20,
   "train_min_p": 0.0,
   "epochs": 1,
-  "train_indices": [4833, 3620],
+  "train_indices": [
+    4833,
+    3620
+  ],
   "shuffle_train": true,
-  "reward_mode": "final_numeric",
+  "reward_mode": "legacy_final_numeric",
   "advantage_normalize": true,
   "advantage_std_unbiased": true,
   "advantage_eps": 0.0001,
   "kl_coef": 0.0,
-  "optimizer_lr": 0.00001,
-  "optimizer_eps": 0.00000001,
+  "optimizer_lr": 1e-05,
+  "optimizer_eps": 1e-08,
   "optimizer_weight_decay": 0.0,
   "optimizer_chunk_size": 1000000,
   "grad_clip": 1.0,
@@ -44,5 +47,7 @@
   "eval_min_p": 0.0,
   "eval_max_new_tokens": 1024,
   "eval_batch_size": 16,
-  "eval_seed": 12345
+  "eval_seed": 12345,
+  "train_sampling_policy": "legacy",
+  "optimizer_cpu_quantize": false
 }

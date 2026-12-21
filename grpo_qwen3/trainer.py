@@ -24,6 +24,8 @@ from datetime import datetime
 import pandas as pd
 import psutil
 import torch
+from contextlib import nullcontext
+from transformers import GenerationConfig, LogitsProcessorList
 
 from .common import (
     dtype_from_name,
@@ -36,7 +38,10 @@ from .common import (
 )
 from .config import config_to_dict
 from .optimizer import OffloadedAdamW
-from .reward import compute_group_advantages, extract_final_answer, reward_score
+from .reward import compute_group_advantages, score_completion
+from .data_split import training_indices
+from .objective import token_loss, sequence_denominator, gradient_multiplier
+from .rollout import SelectedLogProbs
 
 
 CUMULATIVE_KEYS = [
@@ -66,23 +71,8 @@ def _zero_cumulative():
 
 
 def _select_training_subset(train_df_len, cfg):
-    if cfg.train_indices is not None:
-        subset = list(cfg.train_indices)
-        if len(set(subset)) != len(subset):
-            raise ValueError("train_indices contains duplicates.")
-        if any(i < 0 or i >= train_df_len for i in subset):
-            raise ValueError("train_indices must refer to valid train.parquet row positions.")
-        return subset
-    if cfg.max_train_examples is not None:
-        if cfg.max_train_examples > train_df_len:
-            raise ValueError(
-                f"max_train_examples={cfg.max_train_examples} exceeds training split size {train_df_len}."
-            )
-        base = list(range(train_df_len))
-        rng = random.Random(cfg.seed)
-        rng.shuffle(base)
-        return base[:cfg.max_train_examples]
-    return list(range(train_df_len))
+    return training_indices(train_df_len, cfg.validation_size, cfg.validation_seed,
+                            cfg.seed, cfg.train_indices, cfg.max_train_examples)
 
 
 def _epoch_order(subset, cfg, epoch_idx):
@@ -116,144 +106,156 @@ def _compute_reward_stats(rewards, cfg):
     }
 
 
-def _generate_one(model, tokenizer, prompt_ids, ground_truth, cfg, seed, stop_ids):
-    """Generate exactly one sampled completion (batch size 1, sequential)."""
+def _generate_batch(model, tokenizer, prompt_ids, ground_truth, cfg, seed, stop_ids, batch_size):
+    """Batch rollouts independently from the backward microbatch size."""
     model.eval()
-    inp = torch.tensor([prompt_ids], dtype=torch.long, device="mps")
+    inp = torch.tensor([prompt_ids] * batch_size, dtype=torch.long, device="mps")
     att = torch.ones_like(inp)
-    if cfg.train_do_sample:
-        kwargs = {
-            "max_new_tokens": cfg.train_max_new_tokens,
-            "do_sample": True,
-            "temperature": cfg.train_temperature,
-            "top_p": cfg.train_top_p,
-            "top_k": cfg.train_top_k,
-            "pad_token_id": tokenizer.pad_token_id,
-            "attention_mask": att,
-            "input_ids": inp,
-        }
-        if cfg.train_min_p > 0.0:
+    pad_id = tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = tokenizer.eos_token_id
+    kwargs = dict(input_ids=inp, attention_mask=att, pad_token_id=pad_id,
+                  max_new_tokens=cfg.train_max_new_tokens, do_sample=True)
+    recorder = None
+    if cfg.train_sampling_policy == "matched":
+        # Fresh config avoids inherited top-k, suppression, repetition or forced
+        # tokens. Temperature is applied once inside the recording processor.
+        recorder = SelectedLogProbs(cfg.train_temperature)
+        kwargs["generation_config"] = GenerationConfig(
+            eos_token_id=sorted(stop_ids), bos_token_id=tokenizer.bos_token_id,
+            pad_token_id=pad_id, do_sample=True, temperature=1.0,
+            top_k=0, top_p=1.0, use_cache=True)
+        kwargs["logits_processor"] = LogitsProcessorList([recorder])
+    else:
+        kwargs.update(temperature=cfg.train_temperature, top_p=cfg.train_top_p,
+                      top_k=cfg.train_top_k)
+        if cfg.train_min_p > 0:
             kwargs["min_p"] = cfg.train_min_p
         if cfg.train_repetition_penalty is not None:
             kwargs["repetition_penalty"] = cfg.train_repetition_penalty
-    else:
-        kwargs = {
-            "max_new_tokens": cfg.train_max_new_tokens,
-            "do_sample": False,
-            "pad_token_id": tokenizer.pad_token_id,
-            "attention_mask": att,
-            "input_ids": inp,
-        }
-        if cfg.train_repetition_penalty is not None:
-            kwargs["repetition_penalty"] = cfg.train_repetition_penalty
-
     torch.manual_seed(int(seed))
     torch.mps.synchronize()
     start = time.perf_counter()
     with torch.no_grad():
         out = model.generate(**kwargs)
+        old_logps = recorder.finish(out) if recorder is not None else None
     torch.mps.synchronize()
     gen_time = time.perf_counter() - start
+    items = []
+    for i, raw in enumerate(out[:, len(prompt_ids):].cpu().tolist()):
+        end = next((j + 1 for j, t in enumerate(raw) if t in stop_ids), len(raw))
+        found_eos = end > 0 and raw[end - 1] in stop_ids
+        response_ids = raw[:end]
+        completion = tokenizer.decode(response_ids, skip_special_tokens=True)
+        truncated = not found_eos and len(raw) >= cfg.train_max_new_tokens
+        scoring = score_completion(completion, ground_truth, cfg.reward_mode,
+                                   found_eos=found_eos, truncated=truncated,
+                                   format_bonus=cfg.format_bonus,
+                                   require_eos=cfg.require_eos_for_reward)
+        items.append(dict(response_ids=response_ids, completion=completion,
+                          gen_time=gen_time / batch_size, response_tokens=len(response_ids),
+                          batch_seed=seed, batch_position=i,
+                          rollout_logps=old_logps[i][:end] if old_logps is not None else None,
+                          **scoring))
+    return items
 
-    response_raw = out[0, len(prompt_ids):].cpu().tolist()
-    trunc_idx = len(response_raw)
-    found_eos = False
-    for j, token_id in enumerate(response_raw):
-        if token_id in stop_ids:
-            trunc_idx = j + 1
-            found_eos = True
-            break
-    response_ids = response_raw[:trunc_idx]
-    completion = tokenizer.decode(response_ids, skip_special_tokens=True)
-    reward = reward_score(completion, ground_truth, mode=cfg.reward_mode)
-    extracted = extract_final_answer(completion, mode=cfg.reward_mode)
-    truncated = (not found_eos) and len(response_raw) >= cfg.train_max_new_tokens
-    return {
-        "response_ids": response_ids,
-        "completion": completion,
-        "reward": float(reward),
-        "extracted_answer": str(extracted) if extracted is not None else None,
-        "gen_time": gen_time,
-        "response_tokens": len(response_ids),
-        "found_eos": found_eos,
-        "truncated": bool(truncated),
-    }
+
+def _generate_one(model, tokenizer, prompt_ids, ground_truth, cfg, seed, stop_ids):
+    return _generate_batch(model, tokenizer, prompt_ids, ground_truth, cfg, seed, stop_ids, 1)[0]
+
+
+def _autocast(cfg, dtype, device):
+    return (torch.autocast("mps", dtype=dtype)
+            if cfg.autocast and dtype in (torch.float16, torch.bfloat16)
+            and torch.device(device).type == "mps" else nullcontext())
+
+
+def response_logps(model, prompt_ids, response_ids, cfg, dtype):
+    """Score response positions only (including EOS), with matched temperature."""
+    device = next(model.parameters()).device
+    r = len(response_ids)
+    if not prompt_ids or not r:
+        raise ValueError("Scoring needs nonempty prompt and completion")
+    ids = torch.tensor([prompt_ids + response_ids], dtype=torch.long, device=device)
+    targets = torch.tensor(response_ids, dtype=torch.long, device=device)
+    with _autocast(cfg, dtype, device):
+        logits = model(input_ids=ids, attention_mask=torch.ones_like(ids),
+                       use_cache=False, logits_to_keep=r + 1).logits
+    logits = logits[0, :-1].float()
+    if cfg.train_sampling_policy == "matched":
+        logits = logits / cfg.train_temperature
+    # Cross entropy avoids explicitly retaining a second vocabulary log-prob tensor.
+    return -torch.nn.functional.cross_entropy(logits, targets, reduction="none")
 
 
 def _score_completion(model, ref_model, prompt_ids, response_ids, advantage,
-                      cfg, dtype):
-    """Teacher-forced per-token log-prob scoring and backward for one completion."""
-    model.train()
-    p = len(prompt_ids)
-    r = len(response_ids)
-    full_ids = prompt_ids + response_ids
-    ids = torch.tensor([full_ids], dtype=torch.long, device="mps")
-    att = torch.ones_like(ids)
-    resp_tensor = torch.tensor(response_ids, dtype=torch.long, device="mps")
-
-    torch.mps.synchronize()
+                      cfg, dtype, old_logps=None, reference_logps=None):
+    """Teacher-forced log-prob scoring and backward, one completion at a time."""
+    device = next(model.parameters()).device
+    def sync():
+        if device.type == "mps":
+            torch.mps.synchronize()
+    sync()
     start = time.perf_counter()
-    if cfg.autocast:
-        with torch.autocast("mps", dtype=dtype):
-            outputs = model(input_ids=ids, attention_mask=att, use_cache=False)
-    else:
-        outputs = model(input_ids=ids, attention_mask=att, use_cache=False)
-
-    logits = outputs.logits
-    # Response token t is predicted by logits at position p + t - 1.
-    resp_logits = logits[0, p - 1:p + r - 1, :].float()
-    log_probs = torch.log_softmax(resp_logits, dim=-1)
-    selected = log_probs.gather(-1, resp_tensor[:, None]).squeeze(-1)
-
-    kl_loss_scaled = 0.0
-    kl_mean = 0.0
     ref_time = 0.0
-    if cfg.kl_coef > 0.0:
+    if cfg.kl_coef > 0.0 and reference_logps is None:
         ref_start = time.perf_counter()
         ref_model.eval()
-        if cfg.autocast:
-            with torch.autocast("mps", dtype=dtype):
-                with torch.no_grad():
-                    ref_out = ref_model(input_ids=ids, attention_mask=att, use_cache=False)
-        else:
-            with torch.no_grad():
-                ref_out = ref_model(input_ids=ids, attention_mask=att, use_cache=False)
-        ref_logits = ref_out.logits[0, p - 1:p + r - 1, :].float()
-        ref_logp_all = torch.log_softmax(ref_logits, dim=-1)
-        ref_selected = ref_logp_all.gather(-1, resp_tensor[:, None]).squeeze(-1)
-        delta = ref_selected - selected
-        kl_tokens = torch.exp(delta) - delta - 1.0
-        kl_mean = kl_tokens.mean()
-        kl_loss_scaled = (cfg.kl_coef * kl_mean) / cfg.gradient_accumulation_steps
+        with torch.no_grad():
+            reference_logps = response_logps(ref_model, prompt_ids, response_ids, cfg, dtype).cpu()
         ref_time = time.perf_counter() - ref_start
 
-    loss_i = -(float(advantage) * selected.mean())
-    if cfg.kl_coef > 0.0:
-        loss_i = loss_i + cfg.kl_coef * kl_mean
+    model.train()
+    selected = response_logps(model, prompt_ids, response_ids, cfg, dtype)
+    old = (torch.as_tensor(old_logps, dtype=torch.float32, device=device)
+           if old_logps is not None else None)
+    if old is not None and old.shape != selected.shape:
+        raise ValueError("Rollout/scoring token count mismatch")
+    # Legacy or synthetic verification uses the fresh log-prob objective;
+    # matched rollouts use the actual behavior probability recorded at decode.
+    policy_tokens = (-float(advantage) * selected if old is None else
+                     token_loss(selected, float(advantage), old, cfg.clip_epsilon))
+    denominator = sequence_denominator(cfg.loss_type, len(response_ids), cfg.train_max_new_tokens)
+    kl_tokens = torch.zeros_like(selected)
+    if cfg.kl_coef > 0:
+        delta = reference_logps.to(device) - selected
+        kl_tokens = torch.expm1(delta) - delta
+    loss_i = (policy_tokens + cfg.kl_coef * kl_tokens).sum() / denominator
     scaled_loss = loss_i / cfg.gradient_accumulation_steps
+    value = float(scaled_loss.detach().item())
+    if not math.isfinite(value):
+        raise RuntimeError(f"Non-finite GRPO objective: {value}")
+    (scaled_loss * cfg.loss_scale).backward()
+    sync()
+    with torch.no_grad():
+        ratio = (selected.detach() - old).exp() if old is not None else None
+        return dict(loss_unscaled=float(loss_i.item()), loss_scaled=value,
+                    kl_mean=float(kl_tokens.mean().item()),
+                    kl_loss_scaled=float((cfg.kl_coef * kl_tokens.sum() / denominator /
+                                          cfg.gradient_accumulation_steps).item()),
+                    mean_logp=float(selected.mean().item()),
+                    rollout_logp_mae=(float((selected - old).abs().mean().item()) if old is not None else None),
+                    clip_fraction=(float(((ratio < 1-cfg.clip_epsilon) |
+                                          (ratio > 1+cfg.clip_epsilon)).float().mean().item()) if ratio is not None else None),
+                    reference_logps=reference_logps,
+                    score_time=time.perf_counter() - start, ref_time=ref_time)
 
-    scaled_loss_value = float(scaled_loss.item())
-    if not math.isfinite(scaled_loss_value):
-        raise RuntimeError(
-            f"Non-finite GRPO loss encountered ({scaled_loss_value}); numerical stability failed."
-        )
-    scaled_loss.backward()
-    torch.mps.synchronize()
-    score_time = time.perf_counter() - start
 
-    return {
-        "loss_unscaled": float(loss_i.item()),
-        "loss_scaled": scaled_loss_value,
-        "kl_mean": float(kl_mean.item()) if cfg.kl_coef > 0.0 else 0.0,
-        "kl_loss_scaled": float(kl_loss_scaled.item() if isinstance(kl_loss_scaled, torch.Tensor) else kl_loss_scaled),
-        "mean_logp": float(selected.mean().item()),
-        "score_time": score_time,
-        "ref_time": ref_time,
-    }
+def _offload_accumulated_grads(params, buffers):
+    """Optional FP32 CPU accumulation: transfer each microbatch, then free GPU grads."""
+    for i, p in enumerate(params):
+        if p.grad is None:
+            continue
+        grad = p.grad.detach().to("cpu", dtype=torch.float32, copy=True)
+        if buffers[i] is None:
+            buffers[i] = grad
+        else:
+            buffers[i].add_(grad)
+        p.grad = None
 
 
 def verify_policy_master(model, optimizer, params):
-    """Verify FP32 master weights/q moments are finite and GPU policy matches BF16 master."""
+    """Verify FP32 master weights/q moments are finite and GPU policy matches master cast to parameter dtype."""
     master_finite = True
     policy_finite = True
     matches = True
@@ -261,10 +263,10 @@ def verify_policy_master(model, optimizer, params):
         master = optimizer.master_weights[i]
         if not torch.isfinite(master).all().item():
             master_finite = False
-        master_bf16 = master.to(torch.bfloat16)
+        master_bf16 = master.to(p.dtype)
         if not torch.isfinite(master_bf16).all().item():
             policy_finite = False
-        policy_cpu = p.detach().cpu().to(torch.bfloat16)
+        policy_cpu = p.detach().cpu()
         if not torch.isfinite(policy_cpu).all().item():
             policy_finite = False
         if not torch.equal(master_bf16, policy_cpu):
@@ -438,6 +440,10 @@ def train(cfg, resume_from=None, verbose=True):
         raise RuntimeError("MPS backend is unavailable; torch-mps-amd AMD GPU acceleration required.")
 
     dtype = dtype_from_name(cfg.dtype)
+    if cfg.cpu_threads is not None:
+        torch.set_num_threads(cfg.cpu_threads)
+    if cfg.train_sampling_policy == "legacy":
+        print("WARNING: legacy rollout/scoring mismatch enabled for historical reproduction.", flush=True)
     os.makedirs(cfg.output_dir, exist_ok=True)
     checkpoint_dir_abs = os.path.abspath(cfg.checkpoint_dir)
 
@@ -481,8 +487,9 @@ def train(cfg, resume_from=None, verbose=True):
     ref_model = None
     if cfg.kl_coef > 0.0:
         # Optional KL regularization uses a frozen reference copy of the original checkpoint weights.
-        ref_model = load_model(cfg.model_name, cfg.dtype)
-        ref_model.eval()
+        ref_model = load_model(cfg.model_name, cfg.dtype if cfg.reference_device == "mps" else "float32",
+                               copy_to_mps=cfg.reference_device == "mps")
+        ref_model.eval().requires_grad_(False)
 
     stop_ids = {int(tokenizer.eos_token_id)} if tokenizer.eos_token_id is not None else set()
     eos_cfg = getattr(model.generation_config, "eos_token_id", tokenizer.eos_token_id)
@@ -506,6 +513,8 @@ def train(cfg, resume_from=None, verbose=True):
         weight_decay=cfg.optimizer_weight_decay,
         chunk_size=cfg.optimizer_chunk_size,
         param_names=param_names,
+        cpu_quantize=cfg.optimizer_cpu_quantize,
+        update_diagnostics=cfg.optimizer_update_diagnostics,
     )
 
     cumulative = _zero_cumulative()
@@ -519,6 +528,14 @@ def train(cfg, resume_from=None, verbose=True):
             raise FileNotFoundError(f"Missing trainer state file: {trainer_state_path}")
         opt_state = torch.load(opt_state_path, map_location="cpu", weights_only=True)
         trainer_state = json.load(open(trainer_state_path, "r", encoding="utf-8"))
+        previous_config = trainer_state.get("config_snapshot", {})
+        for key in ("seed", "train_indices", "max_train_examples", "shuffle_train",
+                    "validation_size", "validation_seed", "group_size",
+                    "generation_batch_size", "dtype", "gradient_accumulation_steps",
+                    "gradient_accumulation_dtype", "policy_iterations",
+                    "train_sampling_policy", "train_temperature", "train_top_p", "train_top_k"):
+            if key in previous_config and previous_config[key] != getattr(cfg, key):
+                raise ValueError(f"Resume configuration differs in {key}; start a new run instead.")
         optimizer.load_state_dict(opt_state)
         if optimizer.step_count != int(trainer_state.get("optimizer_step", -1)):
             raise ValueError(
@@ -542,6 +559,8 @@ def train(cfg, resume_from=None, verbose=True):
         pos = int(trainer_state["next_position"])
         cumulative = {k: trainer_state.get(k, 0) for k in CUMULATIVE_KEYS}
         resume_start_consistency = verify_policy_master(model, optimizer, params)
+        if not all(resume_start_consistency.values()):
+            raise RuntimeError("Resume checkpoint policy and master weights are inconsistent.")
     else:
         epoch = 0
         pos = 0
@@ -555,6 +574,8 @@ def train(cfg, resume_from=None, verbose=True):
     def observe_resources():
         gm = gpu_memory_stats()
         sm = system_memory_stats()
+        if gm["driver_bytes"] > gm["recommended_max_bytes"]:
+            raise RuntimeError("Observed MPS driver memory exceeds recommended maximum; reduce generation batch, response length, or offload the reference.")
         if gm["current_bytes"] > cumulative["cumulative_peak_gpu_current_bytes"]:
             cumulative["cumulative_peak_gpu_current_bytes"] = gm["current_bytes"]
         if gm["driver_bytes"] > cumulative["cumulative_peak_gpu_driver_bytes"]:
@@ -573,6 +594,12 @@ def train(cfg, resume_from=None, verbose=True):
 
     gradient_accumulation_steps = cfg.gradient_accumulation_steps
     accum_count = 0
+    active_count = 0
+    active_tokens = 0
+    pending_rollouts = []
+    rollout_logp_mae = []
+    clip_fractions = []
+    cpu_grad_buffers = [None] * len(params) if cfg.gradient_accumulation_dtype == "float32_cpu" else None
     pending_rewards = []
     pending_group_stats = []
     pending_group_rewards = []
@@ -615,13 +642,12 @@ def train(cfg, resume_from=None, verbose=True):
             completions = []
             rewards = []
             q_start_gen = time.perf_counter()
-            for j in range(group_size):
+            for j in range(0, group_size, cfg.generation_batch_size):
                 seed = cfg.seed + epoch * 100003 + train_idx * 1009 + j
-                item = _generate_one(
-                    model, tokenizer, prompt_ids, gt, cfg, seed, stop_ids
-                )
-                completions.append(item)
-                rewards.append(item["reward"])
+                batch = _generate_batch(model, tokenizer, prompt_ids, gt, cfg, seed, stop_ids,
+                                        min(cfg.generation_batch_size, group_size - j))
+                completions.extend(batch)
+                rewards.extend(item["reward"] for item in batch)
                 gm, sm = observe_resources()
                 pending_window_gpu_current = max(pending_window_gpu_current, gm["current_bytes"])
                 pending_window_gpu_driver = max(pending_window_gpu_driver, gm["driver_bytes"])
@@ -629,11 +655,16 @@ def train(cfg, resume_from=None, verbose=True):
                 pending_window_rss = max(pending_window_rss, sm["process_rss_bytes"])
             question_gen_time = time.perf_counter() - q_start_gen
 
-            stats = _compute_reward_stats(rewards, cfg)
-            advantages = stats["advantages"]
+            valid = [not (cfg.mask_truncated_completions and c["truncated"]) for c in completions]
+            active_rewards = [reward for reward, include in zip(rewards, valid) if include]
+            stats = (_compute_reward_stats(active_rewards, cfg) if active_rewards else
+                     {"mean_reward": 0.0, "std_reward": 0.0, "advantages": []})
+            active_adv = iter(stats["advantages"])
+            advantages = [next(active_adv) if include else 0.0 for include in valid]
             group_mean = stats["mean_reward"]
             group_std = stats["std_reward"]
             group_reward_sum = sum(rewards)
+            group_correct = sum(c["correct"] for c in completions)
             question_generation_tokens = sum(c["response_tokens"] for c in completions)
 
             # Log per-question generated completions, rewards and advantages.
@@ -653,7 +684,13 @@ def train(cfg, resume_from=None, verbose=True):
                 "completions": [
                     {
                         "completion_index": j,
-                        "seed": cfg.seed + epoch * 100003 + train_idx * 1009 + j,
+                        "seed": c["batch_seed"],
+                        "batch_position": c["batch_position"],
+                        "rollout_logps": c["rollout_logps"],
+                        "correct": c["correct"],
+                        "canonical_format": c["canonical_format"],
+                        "marker_count": c["marker_count"],
+                        "masked": not valid[j],
                         "completion": c["completion"],
                         "response_tokens": c["response_tokens"],
                         "found_eos": c["found_eos"],
@@ -691,13 +728,24 @@ def train(cfg, resume_from=None, verbose=True):
             for j, c in enumerate(completions):
                 adv = float(advantages[j])
                 response_ids = c["response_ids"]
+                accum_count += 1
+                if not valid[j] or not response_ids:
+                    continue
+                active_count += 1
+                active_tokens += len(response_ids)
                 if adv == 0.0 and cfg.kl_coef == 0.0:
-                    accum_count += 1
                     continue
                 result = _score_completion(
                     model, ref_model, prompt_ids, response_ids,
-                    adv, cfg, dtype
-                )
+                    adv, cfg, dtype, old_logps=c["rollout_logps"])
+                if cpu_grad_buffers is not None:
+                    _offload_accumulated_grads(params, cpu_grad_buffers)
+                if cfg.policy_iterations > 1:
+                    pending_rollouts.append((prompt_ids, response_ids, adv,
+                                             c["rollout_logps"], result["reference_logps"]))
+                if result["rollout_logp_mae"] is not None:
+                    rollout_logp_mae.append(result["rollout_logp_mae"])
+                    clip_fractions.append(result["clip_fraction"])
                 pending_scored_tokens += len(response_ids)
                 pending_loss_sum += result["loss_scaled"]
                 pending_score_time += result["score_time"]
@@ -709,21 +757,20 @@ def train(cfg, resume_from=None, verbose=True):
                 pending_window_gpu_driver = max(pending_window_gpu_driver, gm["driver_bytes"])
                 pending_window_ram = max(pending_window_ram, sm["ram_used_bytes"])
                 pending_window_rss = max(pending_window_rss, sm["process_rss_bytes"])
-                accum_count += 1
 
             # Cumulative counters for the processed question.
             cumulative["completed_questions"] += 1
             cumulative["completed_groups"] += 1
             cumulative["completed_completions"] += group_size
             cumulative["cumulative_reward_sum"] += float(group_reward_sum)
-            cumulative["cumulative_correct_completions"] += int(group_reward_sum)
+            cumulative["cumulative_correct_completions"] += group_correct
             cumulative["cumulative_generated_tokens"] += question_generation_tokens
             cumulative["cumulative_scored_tokens"] += question_scored_tokens
             cumulative["cumulative_gen_time_s"] += question_gen_time
             cumulative["cumulative_scoring_time_s"] += question_score_time
             cumulative["cumulative_training_time_s"] += question_gen_time + question_score_time
 
-            boundary = accum_count == gradient_accumulation_steps
+            boundary = accum_count == gradient_accumulation_steps or pos == qlen
             optimizer_update_time = 0.0
             optimizer_stats = None
             gradients_present = False
@@ -731,12 +778,22 @@ def train(cfg, resume_from=None, verbose=True):
             skipped_zero_grad = False
 
             if boundary:
-                gradients_present = any(p.grad is not None for p in params)
+                gradients_present = (any(g is not None for g in cpu_grad_buffers)
+                                     if cpu_grad_buffers is not None else any(p.grad is not None for p in params))
+                multiplier = gradient_multiplier(cfg.loss_type, gradient_accumulation_steps,
+                                                 active_count, active_tokens, cfg.loss_scale)
+                # Scale logged objective to the actual (possibly partial) window.
+                loss_multiplier = multiplier * cfg.loss_scale if multiplier is not None else 0.0
+                pending_loss_sum *= loss_multiplier
+                pending_kl_scaled_sum *= loss_multiplier
                 if gradients_present:
                     torch.mps.synchronize()
                     opt_start = time.perf_counter()
-                    optimizer_stats = optimizer.step(grad_clip=cfg.grad_clip)
+                    optimizer_stats = optimizer.step(grad_clip=cfg.grad_clip, grads_cpu=cpu_grad_buffers,
+                                                     grad_multiplier=multiplier)
                     optimizer.zero_grad(set_to_none=True)
+                    if cpu_grad_buffers is not None:
+                        cpu_grad_buffers = [None] * len(params)
                     torch.mps.synchronize()
                     optimizer_update_time = time.perf_counter() - opt_start
                     skipped_zero_grad = bool(optimizer_stats.get("skipped_zero_grad", False))
@@ -783,6 +840,11 @@ def train(cfg, resume_from=None, verbose=True):
                     "advantages": pending_advantages,
                     "mean_reward": float(window_mean_reward),
                     "n_completions": n_completions_window,
+                    "active_completions": active_count,
+                    "active_tokens": active_tokens,
+                    "rollout_logp_mae": sum(rollout_logp_mae)/len(rollout_logp_mae) if rollout_logp_mae else None,
+                    "clip_fraction": sum(clip_fractions)/len(clip_fractions) if clip_fractions else None,
+                    "optimizer_update_diagnostics": {k: v for k, v in (optimizer_stats or {}).items() if k in {"changed_elements", "changed_fraction", "master_update_l2", "quantized_update_l2"}},
                     "n_groups": len(pending_group_stats),
                     "loss": float(pending_loss_sum),
                     "kl_scaled_term_sum": float(pending_kl_scaled_sum),
@@ -876,8 +938,64 @@ def train(cfg, resume_from=None, verbose=True):
                         flush=True,
                     )
 
+                # Optional additional clipped optimization iterations. The recorded
+                # behavior log-probs and frozen reference scores never change.
+                # Only checkpoint after the complete rollout window.
+                window_start_step = optimizer.step_count - int(actual_update)
+                if actual_update and pending_rollouts:
+                    for iteration in range(1, cfg.policy_iterations):
+                        if cfg.max_optimizer_steps is not None and optimizer.step_count >= cfg.max_optimizer_steps:
+                            break
+                        reuse_loss = 0.0
+                        reuse_time = 0.0
+                        reuse_tokens = 0
+                        fractions = []
+                        for prompt, response, adv, old, ref in pending_rollouts:
+                            result = _score_completion(model, ref_model, prompt, response, adv, cfg,
+                                                       dtype, old_logps=old, reference_logps=ref)
+                            if cpu_grad_buffers is not None:
+                                _offload_accumulated_grads(params, cpu_grad_buffers)
+                            reuse_loss += result["loss_scaled"] * loss_multiplier
+                            reuse_time += result["score_time"]
+                            reuse_tokens += len(response)
+                            fractions.append(result["clip_fraction"])
+                            observe_resources()
+                        torch.mps.synchronize()
+                        opt_start = time.perf_counter()
+                        new_stats = optimizer.step(grad_clip=cfg.grad_clip, grads_cpu=cpu_grad_buffers,
+                                                   grad_multiplier=multiplier)
+                        optimizer.zero_grad(set_to_none=True)
+                        if cpu_grad_buffers is not None:
+                            cpu_grad_buffers = [None] * len(params)
+                        torch.mps.synchronize()
+                        opt_time = time.perf_counter() - opt_start
+                        cumulative["cumulative_scored_tokens"] += reuse_tokens
+                        cumulative["cumulative_scoring_time_s"] += reuse_time
+                        cumulative["cumulative_optimizer_time_s"] += opt_time
+                        cumulative["cumulative_training_time_s"] += reuse_time + opt_time
+                        if new_stats.get("skipped_zero_grad"):
+                            cumulative["cumulative_skipped_zero_grad_updates"] += 1
+                        else:
+                            cumulative["cumulative_loss_sum"] += reuse_loss
+                        metrics_file.write(json.dumps({
+                            "event": "optimizer_reuse_update_skipped" if new_stats.get("skipped_zero_grad") else "optimizer_reuse_update",
+                            "optimizer_step": optimizer.step_count, "policy_iteration": iteration + 1,
+                            "train_row_indices": [g["train_row_index"] for g in pending_group_stats],
+                            "loss": reuse_loss, "clip_fraction": sum(fractions) / len(fractions),
+                            "scoring_time_s": reuse_time, "optimizer_update_time_s": opt_time,
+                            "scored_response_tokens": reuse_tokens, **new_stats,
+                        }) + "\n")
+                        metrics_file.flush()
+                        observe_resources()
+                        if new_stats.get("skipped_zero_grad"):
+                            break
                 # Reset gradient accumulation window.
                 accum_count = 0
+                active_count = 0
+                active_tokens = 0
+                pending_rollouts = []
+                rollout_logp_mae = []
+                clip_fractions = []
                 pending_rewards = []
                 pending_group_stats = []
                 pending_group_rewards = []
@@ -893,7 +1011,21 @@ def train(cfg, resume_from=None, verbose=True):
                 pending_window_ram = 0
                 pending_window_rss = 0
 
-                if actual_update and optimizer.step_count % cfg.checkpoint_every_steps == 0:
+                if (cfg.model_checkpoint_every_steps and optimizer.step_count > window_start_step
+                        and optimizer.step_count // cfg.model_checkpoint_every_steps > window_start_step // cfg.model_checkpoint_every_steps):
+                    model_dir = os.path.join(cfg.output_dir, "model_checkpoints", f"step_{optimizer.step_count:06d}")
+                    light_start = time.perf_counter()
+                    model.save_pretrained(model_dir, safe_serialization=True)
+                    tokenizer.save_pretrained(model_dir)
+                    elapsed = time.perf_counter() - light_start
+                    cumulative["cumulative_checkpoint_time_s"] += elapsed
+                    metrics_file.write(json.dumps({"event": "model_checkpoint", "path": model_dir,
+                                                    "optimizer_step": optimizer.step_count,
+                                                    "save_time_s": elapsed}) + "\n")
+                    metrics_file.flush()
+                    _prune_checkpoints(cfg, os.path.dirname(model_dir), model_dir)
+                if (optimizer.step_count > window_start_step and
+                    optimizer.step_count // cfg.checkpoint_every_steps > window_start_step // cfg.checkpoint_every_steps):
                     save_checkpoint(
                         model, tokenizer, optimizer, cfg,
                         checkpoint_dir_abs, epoch, pos, cumulative,
@@ -906,6 +1038,7 @@ def train(cfg, resume_from=None, verbose=True):
         epoch += 1
         pos = 0
 
+    assert accum_count == 0, "Cannot save a final checkpoint with pending gradients"
     # Final checkpoint: reuse an existing checkpoint at the same optimizer step if valid;
     # otherwise write a fresh checkpoint.
     reuse_final = False

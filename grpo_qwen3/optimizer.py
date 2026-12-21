@@ -22,8 +22,14 @@ class OffloadedAdamW:
         weight_decay=0.0,
         chunk_size=1_000_000,
         param_names=None,
+        cpu_quantize=True,
+        update_diagnostics=False,
     ):
         self.params = list(params)
+        if not self.params:
+            raise ValueError("Optimizer requires parameters.")
+        self.cpu_quantize = bool(cpu_quantize)
+        self.update_diagnostics = bool(update_diagnostics)
         self.lr = float(lr)
         self.betas = tuple(float(b) for b in betas)
         self.eps = float(eps)
@@ -48,8 +54,8 @@ class OffloadedAdamW:
         for i, p in enumerate(self.params):
             if not p.requires_grad:
                 raise ValueError(f"Parameter {i} ({self.param_names[i]}) is not trainable.")
-            if p.device.type != "mps":
-                raise ValueError(f"Parameter {i} must be on MPS, got {p.device}.")
+            if p.device != self.device or p.device.type not in {"mps", "cpu"}:
+                raise ValueError(f"Parameter {i} must be on the common CPU/MPS device, got {p.device}.")
             if not p.is_contiguous():
                 raise ValueError(f"Parameter {i} must be contiguous.")
             if p.numel() != self.master_weights[i].numel():
@@ -65,19 +71,25 @@ class OffloadedAdamW:
                 p.grad.zero_()
 
     @torch.no_grad()
-    def step(self, grad_clip=None):
+    def step(self, grad_clip=None, *, grads_cpu=None, grad_multiplier=1.0):
         """Perform one AdamW update from gradients currently accumulated on GPU."""
         if not self.params:
             return {"grad_norm": 0.0, "clip_coef": 1.0, "params_with_grad": 0}
 
         # Move gradients to CPU FP32. No optimizer state or master weights are
         # ever stored on the GPU; GPU gradients remain BF16.
-        grads_cpu = []
-        for p in self.params:
-            if p.grad is not None:
-                grads_cpu.append(p.grad.detach().cpu().float())
-            else:
-                grads_cpu.append(None)
+        if grads_cpu is None:
+            # clone CPU FP32 inputs as well, so clipping never mutates p.grad.
+            grads_cpu = [p.grad.detach().to("cpu", dtype=torch.float32, copy=True)
+                         if p.grad is not None else None for p in self.params]
+        if len(grads_cpu) != len(self.params):
+            raise ValueError("Unexpected external gradient count.")
+        if not math.isfinite(grad_multiplier) or grad_multiplier <= 0:
+            raise ValueError("grad_multiplier must be positive and finite.")
+        if grad_multiplier != 1.0:
+            for g in grads_cpu:
+                if g is not None:
+                    g.mul_(grad_multiplier)
 
         # Global gradient norm, optional clipping (CPU FP32).
         total_sq = 0.0
@@ -115,6 +127,8 @@ class OffloadedAdamW:
         bias_correction2 = 1.0 - beta2 ** t
 
         params_with_grad = 0
+        changed_elements = 0
+        quantized_update_sq = master_update_sq = 0.0
         for i, p in enumerate(self.params):
             g = grads_cpu[i]
             if g is None:
@@ -124,31 +138,48 @@ class OffloadedAdamW:
             m = self.exp_avg[i]
             v = self.exp_avg_sq[i]
 
+            previous = master.clone() if self.update_diagnostics else None
             # Decoupled AdamW weight decay, then standard Adam moments.
             if self.weight_decay != 0.0:
                 master.mul_(1.0 - self.lr * self.weight_decay)
             m.mul_(beta1).add_(g, alpha=1.0 - beta1)
             v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
             bias_correction2_sqrt = math.sqrt(bias_correction2)
-            denom = (v.sqrt() / bias_correction2_sqrt).add_(self.eps)
+            denom = v.sqrt().div_(bias_correction2_sqrt).add_(self.eps)
             step_size = self.lr / bias_correction1
             master.addcdiv_(m, denom, value=-step_size)
 
-            # Copy updated FP32 master back to the GPU BF16 parameter in chunks.
+            if previous is not None:
+                master_update_sq += float((master - previous).square().sum().item())
+            # Copy updated FP32 master back to policy parameters in chunks.
             flat_p = p.data.view(-1)
             flat_master = master.view(-1)
             numel = master.numel()
             for start in range(0, numel, self.chunk_size):
                 end = min(start + self.chunk_size, numel)
-                chunk = flat_master[start:end].to(self.device, dtype=p.dtype)
+                source = flat_master[start:end]
+                if self.cpu_quantize:
+                    chunk = source.to(p.dtype).to(self.device)
+                else:
+                    chunk = source.to(self.device, dtype=p.dtype)
+                if previous is not None:
+                    old = previous.view(-1)[start:end].to(p.dtype)
+                    new = source.to(p.dtype)
+                    changed_elements += int((old != new).sum().item())
+                    quantized_update_sq += float((old.float() - new.float()).square().sum().item())
                 flat_p[start:end].copy_(chunk)
                 del chunk
 
-        return {
-            "grad_norm": grad_norm,
-            "clip_coef": clip_coef,
+        result = {
+            "grad_norm": grad_norm, "clip_coef": clip_coef,
             "params_with_grad": params_with_grad,
         }
+        if self.update_diagnostics:
+            result.update(changed_elements=changed_elements,
+                          changed_fraction=changed_elements / sum(p.numel() for p in self.params),
+                          master_update_l2=math.sqrt(master_update_sq),
+                          quantized_update_l2=math.sqrt(quantized_update_sq))
+        return result
 
     @torch.no_grad()
     def save_state(self, path):
