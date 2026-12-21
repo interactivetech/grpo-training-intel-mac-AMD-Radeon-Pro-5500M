@@ -1,0 +1,6 @@
+[optimizer_update] step=1 epoch=0 completions=32 mean_reward=0.7906 loss=-0.012064 grad_raw=0.7136642095346905 grad_clipped=0.7136642095346905 clip=1.0 GPU_driver_peak=4789.2MB RAM=58.3% gen=310.71s score=15.66s opt=30.70s
+[optimizer_update] step=2 epoch=0 completions=32 mean_reward=0.7625 loss=-0.012748 grad_raw=0.6809843088625438 grad_clipped=0.6809843088625438 clip=1.0 GPU_driver_peak=6520.1MB RAM=58.5% gen=408.32s score=32.48s opt=27.17s
+[optimizer_update] step=3 epoch=0 completions=32 mean_reward=0.6719 loss=0.001402 grad_raw=1.0238411536322474 grad_clipped=0.9999999999990231 clip=0.97671401120316 GPU_driver_peak=6520.4MB RAM=58.4% gen=441.20s score=36.79s opt=36.73s
+[optimizer_update] step=4 epoch=0 completions=32 mean_reward=0.4656 loss=-0.003477 grad_raw=0.6299813963699181 grad_clipped=0.6299813963699181 clip=1.0 GPU_driver_peak=6522.3MB RAM=54.3% gen=549.38s score=23.78s opt=13.68s
+[optimizer_update] step=5 epoch=0 completions=32 mean_reward=0.5719 loss=0.013147 grad_raw=0.7276860051295856 grad_clipped=0.7276860051295856 clip=1.0 GPU_driver_peak=6522.9MB RAM=59.1% gen=361.29s score=10.79s opt=40.04s
+[optimizer_update] step=6 epoch=0 completions=32 mean_reward=0.4750 loss=-0.004078 grad_raw=0.49533314896851366 grad_clipped=0.49533314896851366 clip=1.0 GPU_driver_peak=6527.4MB RAM=55.5% gen=574.14s score=9.30s opt=23.41s

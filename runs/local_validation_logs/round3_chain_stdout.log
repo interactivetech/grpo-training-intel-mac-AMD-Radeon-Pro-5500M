@@ -1,0 +1,4 @@
+----- PRECHECK 2026-12-21 16:32:24 -----
+[disk] /dev/disk1s2   1.8Ti   1.7Ti    57Gi    97%     11M  594M    2%   /System/Volumes/Data
+[mem]  System-wide memory free percentage: 75%
+===== START train_full_v2 2026-12-21 16:32:24 =====
