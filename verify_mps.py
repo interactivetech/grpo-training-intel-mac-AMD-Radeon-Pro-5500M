@@ -25,10 +25,11 @@ from grpo_qwen3.common import (
     prompt_to_ids,
     system_memory_stats,
 )
-from grpo_qwen3.config import GRPOConfig
+from grpo_qwen3.config import GRPOConfig, validate_config
 from grpo_qwen3.optimizer import OffloadedAdamW
 from grpo_qwen3.reward import extract_final_answer, reward_score
-from grpo_qwen3.trainer import _score_completion, verify_policy_master
+from grpo_qwen3.trainer import _score_completion, response_logps, verify_policy_master
+from grpo_qwen3.objective import sequence_denominator
 
 
 def observe_memory(cfg_peaks=None):
@@ -47,6 +48,21 @@ def cosine_similarity(a, b):
     na = torch.linalg.norm(a).item()
     nb = torch.linalg.norm(b).item()
     return dot / (na * nb + 1e-12)
+
+
+def verification_objective(model, prompt_ids, response_ids, advantage, cfg):
+    """The same fixed-completion, no-KL teaching objective as the backward pass.
+
+    Use identical eval-mode forwards before/after to isolate the weight update
+    from train/eval mode differences, and the trainer's own response scorer.
+    """
+    model.eval()
+    with torch.no_grad():
+        selected = response_logps(model, prompt_ids, response_ids, cfg,
+                                  dtype_from_name(cfg.dtype))
+        denominator = sequence_denominator(cfg.loss_type, len(response_ids),
+                                           cfg.train_max_new_tokens)
+        return float(((-advantage * selected).sum() / denominator).item())
 
 
 def main():
@@ -328,6 +344,9 @@ def main():
     cfg.dtype = "bfloat16"
     cfg.train_enable_thinking = False
     cfg.train_max_new_tokens = 512
+    # Preserve the historical truncated sampler for this hardware-only
+    # teaching test. It is not an on-policy GRPO rollout experiment.
+    cfg.train_sampling_policy = "legacy"
     cfg.train_temperature = 0.7
     cfg.train_top_p = 0.8
     cfg.train_top_k = 20
@@ -347,6 +366,7 @@ def main():
     cfg.microbatch_size = 1
     cfg.group_size = 4
     cfg.reward_mode = "final_numeric"
+    validate_config(cfg)
 
     tokenizer = load_tokenizer(cfg.model_name)
     messages = [
@@ -536,6 +556,12 @@ def main():
     advantage = float(reward) if reward == 1.0 else -1.0
     gm, sm = observe_memory(memory_peaks)
 
+    # Measure before and after using the exact same scoring function/mode.
+    # Keep the actual training-mode backward loss separately for diagnostics.
+    loss_before_unscaled = verification_objective(
+        model, train_prompt_ids, response_ids, advantage, cfg)
+    gm, sm = observe_memory(memory_peaks)
+
     # Full-parameter gradient checkpointing backward.
     score_result = _score_completion(
         model, None, train_prompt_ids, response_ids, advantage, cfg, dtype_from_name(cfg.dtype)
@@ -579,26 +605,15 @@ def main():
             changed_params += 1
 
     # Recompute the same teacher-forced objective after the optimizer update.
-    model.eval()
-    ids_full = train_prompt_ids + response_ids
-    ids = torch.tensor([ids_full], dtype=torch.long, device="mps")
-    att_full = torch.ones_like(ids)
-    resp_tensor = torch.tensor(response_ids, dtype=torch.long, device="mps")
-    p = len(train_prompt_ids)
-    r = len(response_ids)
+    torch.mps.synchronize()
     post_start = time.perf_counter()
-    with torch.no_grad(), torch.autocast("mps", dtype=dtype_from_name(cfg.dtype)):
-        outputs_after = model(input_ids=ids, attention_mask=att_full, use_cache=False)
-    resp_logits_after = outputs_after.logits[0, p - 1:p + r - 1, :].float()
-    log_probs_after = torch.log_softmax(resp_logits_after, dim=-1)
-    selected_after = log_probs_after.gather(-1, resp_tensor[:, None]).squeeze(-1)
-    loss_after_unscaled = -(advantage * selected_after.mean())
+    loss_after_unscaled = verification_objective(
+        model, train_prompt_ids, response_ids, advantage, cfg)
     torch.mps.synchronize()
     post_time = time.perf_counter() - post_start
     gm, sm = observe_memory(memory_peaks)
 
-    loss_before_unscaled = score_result["loss_unscaled"]
-    loss_decrease_unscaled = loss_before_unscaled - float(loss_after_unscaled.item())
+    loss_decrease_unscaled = loss_before_unscaled - loss_after_unscaled
     raw_grad_norm = float(optimizer_stats["grad_norm"])
     clip_coef = float(optimizer_stats["clip_coef"])
     clipped_grad_norm = raw_grad_norm * clip_coef if clip_coef < 1.0 else raw_grad_norm
@@ -607,6 +622,7 @@ def main():
         "train_row_index": 0,
         "ground_truth": gt,
         "sampling_settings": {
+            "policy": cfg.train_sampling_policy,
             "enable_thinking": cfg.train_enable_thinking,
             "temperature": cfg.train_temperature,
             "top_p": cfg.train_top_p,
@@ -629,8 +645,10 @@ def main():
         "grad_norm_clipped": clipped_grad_norm,
         "gradient_finite": bool(torch.isfinite(torch.tensor(raw_grad_norm)).item()),
         "gradient_nonzero": raw_grad_norm > 0.0,
-        "loss_unscaled_before_update": float(loss_before_unscaled),
-        "loss_unscaled_after_update": float(loss_after_unscaled.item()),
+        "loss_measurement_mode": "eval_before_and_after",
+        "loss_unscaled_training_backward": score_result["loss_unscaled"],
+        "loss_unscaled_before_update": loss_before_unscaled,
+        "loss_unscaled_after_update": loss_after_unscaled,
         "loss_decrease_after_update": loss_decrease_unscaled,
         "optimizer_step_count": optimizer.step_count,
         "optimizer_init_time_s": None,
@@ -652,6 +670,8 @@ def main():
         "gpu_recommended_max_mb": gm["recommended_max_mb"],
         "ram_percent": sm["ram_percent"],
     }
+    # Print the measurements even when a verification assertion fails.
+    print("Qwen3 gradient checkpointing backward + parameter update:", json.dumps(qwen_backward_update_stage, indent=2))
     assert optimizer_stats["params_with_grad"] == len(params), "Not all Qwen3 parameters received gradients."
     assert qwen_backward_update_stage["gradient_finite"] and qwen_backward_update_stage["gradient_nonzero"], "Qwen3 gradient invalid."
     assert init_consistency["master_finite"] and init_consistency["policy_finite"]
@@ -659,10 +679,10 @@ def main():
     assert final_consistency["master_finite"] and final_consistency["policy_finite"]
     assert final_consistency["policy_matches_fp32_master_quantized"], "Qwen3 GPU policy does not match quantized FP32 master after update."
     assert changed_params > 0 and changed_elements > 0, "Qwen3 parameters did not change after optimizer update."
+    assert torch.isfinite(torch.tensor([loss_before_unscaled, loss_after_unscaled])).all(), "Qwen3 objective nonfinite."
     assert loss_decrease_unscaled > 0.0, f"Qwen3 objective did not decrease after optimizer update: {loss_decrease_unscaled}"
     assert gm["driver_bytes"] <= gm["recommended_max_bytes"], "GPU driver peak exceeds recommended VRAM limit."
     results["stages"]["qwen3_gradient_checkpointing_backward_and_update"] = qwen_backward_update_stage
-    print("Qwen3 gradient checkpointing backward + parameter update:", json.dumps(qwen_backward_update_stage, indent=2))
 
     results["memory_peaks"] = memory_peaks
     results["all_checks_passed"] = True

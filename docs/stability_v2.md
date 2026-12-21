@@ -2,8 +2,47 @@
 
 The original two-question run was a valuable hardware smoke test, not evidence
 of reasoning improvement. The changes below preserve full-parameter training
-on AMD/MPS and make the next experiments more controlled. **None of the new
-GPU paths have yet been benchmarked on the Radeon Pro 5500M.**
+on AMD/MPS and make the next experiments more controlled. The initial local results are preserved in
+[LOCAL_VALIDATION_REPORT.md](../LOCAL_VALIDATION_REPORT.md); corrected matched
+rollouts still require local benchmarking.
+
+## Follow-up after local validation
+
+The first local v2 smoke run exposed a Transformers 4.57.1 default-merging
+issue: Qwen3's temperature 0.6 and top-p 0.95 could be restored even with an
+explicit fresh generation config, changing the sampler after the behavior
+log-prob recorder. Matched rollouts now explicitly disable model-default
+merging and neutralize the built-in sampling warpers. A CPU integration test
+runs real generation with a tiny randomly initialized Qwen3, compares recorded
+log-probs with the final sampling distribution and teacher-forced scoring,
+and checks that no vocabulary entries are filtered.
+
+The MPS verifier also previously compared a temperature-scaled training loss
+to an unscaled post-update loss. It now uses the same trainer scorer, eval mode
+and fixed response both before and after the step. The historical top-k/top-p
+sampling in that hardware test is explicitly legacy (not a matched GRPO
+test); the actual training-mode backward loss is logged separately.
+
+Keep the earlier local-validation artifacts for comparison, but **start fresh
+from the base model** for corrected matched rollouts; do not resume the old
+smoke checkpoint. Use separate directories and keep the seed, LR, prompt
+subset and batch size fixed to compare FP32 and FP16:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python run.py verify
+.venv/bin/python run.py train --config configs/stability_smoke.json --output-dir runs/v2_fixed_fp32_b1 --dtype float32 --generation-batch-size 1 --lr 1e-6
+.venv/bin/python run.py train --config configs/stability_smoke.json --output-dir runs/v2_fixed_fp16_b1 --dtype float16 --loss-scale 128 --generation-batch-size 1 --lr 1e-6
+```
+
+If FP32 runs out of memory, record the failure and continue with FP16. Check
+that the model-default override warning is absent during **matched rollout
+generation** (unrelated legacy/greedy generation may emit other warnings).
+Compare logged rollout log-prob MAE and clip fraction, nonzero optimizer
+updates, rewards, EOS/truncation, timings and peak observed memory. A zero-signal
+smoke run is not evidence that optimizer learning works; extend the smoke
+only if needed to observe a nonzero group. These tests do not establish an
+accuracy improvement.
 
 ## 1. Offline regrade and tests
 

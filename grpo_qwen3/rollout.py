@@ -1,6 +1,6 @@
 """Capture exact selected-token probabilities without retaining vocabulary scores."""
 import torch
-from transformers import LogitsProcessor
+from transformers import GenerationConfig, LogitsProcessor, LogitsProcessorList
 
 
 class SelectedLogProbs(LogitsProcessor):
@@ -24,3 +24,27 @@ class SelectedLogProbs(LogitsProcessor):
         self._record(output_ids)
         self.previous = None
         return torch.stack(self.selected, dim=1).cpu().tolist()
+
+
+def matched_generation_kwargs(temperature, stop_ids, pad_id, bos_id):
+    """Build a full-support sampler and its behavior-log-prob recorder.
+
+    Transformers 4.57.1 can replace fields equal to global defaults with
+    model-specific defaults, even when a fresh GenerationConfig is supplied.
+    Those later warpers would change the distribution *after* our recorder.
+    Disable that merging and explicitly keep HF's sampling warpers neutral.
+    """
+    recorder = SelectedLogProbs(temperature)
+    config = GenerationConfig(
+        eos_token_id=sorted(stop_ids), bos_token_id=bos_id,
+        pad_token_id=pad_id, do_sample=True, temperature=1.0,
+        top_k=0, top_p=1.0, use_cache=True,
+    )
+    return {
+        "generation_config": config,
+        "use_model_defaults": False,
+        "temperature": 1.0,
+        "top_k": 0,
+        "top_p": 1.0,
+        "logits_processor": LogitsProcessorList([recorder]),
+    }, recorder

@@ -25,7 +25,6 @@ import pandas as pd
 import psutil
 import torch
 from contextlib import nullcontext
-from transformers import GenerationConfig, LogitsProcessorList
 
 from .common import (
     dtype_from_name,
@@ -41,7 +40,7 @@ from .optimizer import OffloadedAdamW
 from .reward import compute_group_advantages, score_completion
 from .data_split import training_indices
 from .objective import token_loss, sequence_denominator, gradient_multiplier
-from .rollout import SelectedLogProbs
+from .rollout import matched_generation_kwargs
 
 
 CUMULATIVE_KEYS = [
@@ -118,14 +117,9 @@ def _generate_batch(model, tokenizer, prompt_ids, ground_truth, cfg, seed, stop_
                   max_new_tokens=cfg.train_max_new_tokens, do_sample=True)
     recorder = None
     if cfg.train_sampling_policy == "matched":
-        # Fresh config avoids inherited top-k, suppression, repetition or forced
-        # tokens. Temperature is applied once inside the recording processor.
-        recorder = SelectedLogProbs(cfg.train_temperature)
-        kwargs["generation_config"] = GenerationConfig(
-            eos_token_id=sorted(stop_ids), bos_token_id=tokenizer.bos_token_id,
-            pad_token_id=pad_id, do_sample=True, temperature=1.0,
-            top_k=0, top_p=1.0, use_cache=True)
-        kwargs["logits_processor"] = LogitsProcessorList([recorder])
+        matched_kwargs, recorder = matched_generation_kwargs(
+            cfg.train_temperature, stop_ids, pad_id, tokenizer.bos_token_id)
+        kwargs.update(matched_kwargs)
     else:
         kwargs.update(temperature=cfg.train_temperature, top_p=cfg.train_top_p,
                       top_k=cfg.train_top_k)
