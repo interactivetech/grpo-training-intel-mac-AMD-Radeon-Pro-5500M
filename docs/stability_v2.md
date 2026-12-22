@@ -4,7 +4,9 @@ The original two-question run was a valuable hardware smoke test, not evidence
 of reasoning improvement. The changes below preserve full-parameter training
 on AMD/MPS and make the next experiments more controlled. The initial local results are preserved in
 [LOCAL_VALIDATION_REPORT.md](../LOCAL_VALIDATION_REPORT.md); corrected matched
-rollouts still require local benchmarking.
+rollouts have since been validated locally. See the
+[rounds 1–3 retrospective](../PROJECT_RETROSPECTIVE.md) and
+[round 4 experiment plan](round4_plan.md) for the current findings and next steps.
 
 ## Follow-up after local validation
 
