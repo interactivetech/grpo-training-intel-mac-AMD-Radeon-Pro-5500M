@@ -127,6 +127,7 @@ def main():
     ax.set_title("Rollout/scoring alignment and driver memory")
     ax.set_xlabel("optimizer step")
     ax.set_yscale("log")
+    ax.set_ylim(1.4e-3, 4e-3)
     ax.grid(True, which="both", alpha=0.3)
     ax2 = ax.twinx()
     mem = [m["window_gpu_peak_driver_mb"] for m in ups]
