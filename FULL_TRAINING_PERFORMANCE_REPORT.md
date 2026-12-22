@@ -50,7 +50,7 @@ File "grpo_qwen3/trainer.py", line 572, in observe_resources
     raise RuntimeError("Observed MPS driver memory exceeds recommended maximum; reduce generation batch, response length, or offload the reference.")
 ```
 
-## 3. Final run configuration and results (INTERIM — run in progress)
+## 3. Final run configuration and results
 
 Final settings after the three aborts (all deviations documented):
 
@@ -75,19 +75,95 @@ Interim training telemetry (windows 1–5 of 16 at commit time):
 | 4 | 0.4656 | — | — | 6,522 | 76.1% |
 | 5 | 0.5719 | — | — | 6,523 | 76.1% |
 
-Driver memory plateaus at ~6.5 GB (76% of limit) from window 2 onward — the
-mitigations hold. Baseline held-out performance (step 0): greedy validation
-accuracy **0.5938** on 32 reserved-validation examples at 43.5 tok/s
-(`runs/v2_full_eval_step00/results.json`).
+Driver memory plateaus at ~6.5 GB (76% of limit) from window 2 onward, rising
+to 7,615 MB (88.8% of limit) in later windows — the mitigations hold for the
+whole run (`within_vram_limit: true`).
+
+Final run totals (`runs/v2_full_local/summary.json`): 16/16 optimizer updates
+(0 skipped), 128 questions × 4 = 512 completions, reward sum 284.0, 269/512
+correct (0.525), 101,016 generated tokens at **14.51 tok/s** (batch 1), scoring
+278.5 s, optimizer 330.0 s, checkpoints 82.3 s, **total 7,652.7 s = 2 h 07 m**.
+Peak driver 7,615 MB (88.8% of the 8,573 MB limit), peak current 1,200 MB,
+peak RAM 57.2% (RSS 12.09 GB). Final policy == quantized FP32 master; weights
+finite; no fp16 overflow at loss scale 128.
+
+Per-window telemetry (16 windows):
+
+| Window | Reward | Loss | Grad raw | Clip coef | Rollout MAE (nats) | Driver peak (MB) | Changed weights |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0.791 | −0.0121 | 0.714 | 1.000 | 0.0029 | 4,789 | 18.9% |
+| 2 | 0.762 | −0.0128 | 0.681 | 1.000 | 0.0025 | 6,520 | 22.6% |
+| 3 | 0.672 | +0.0014 | 1.024 | 0.977 | 0.0026 | 6,520 | 18.2% |
+| 4 | 0.466 | −0.0035 | 0.630 | 1.000 | 0.0024 | 6,522 | 15.5% |
+| 5 | 0.572 | +0.0132 | 0.728 | 1.000 | 0.0024 | 6,523 | 14.6% |
+| 6 | 0.475 | −0.0041 | 0.495 | 1.000 | 0.0019 | 6,527 | 13.0% |
+| 7 | 0.638 | −0.0112 | 0.903 | 1.000 | 0.0018 | 6,532 | 12.5% |
+| 8 | 0.809 | +0.0182 | 0.694 | 1.000 | 0.0023 | 7,606 | 11.9% |
+| 9 | 0.650 | +0.0000 | 0.056 | 1.000 | 0.0026 | 7,606 | 11.0% |
+| 10 | 0.328 | −0.0087 | 0.996 | 1.000 | 0.0025 | 7,606 | 11.3% |
+| 11 | 0.666 | −0.0041 | 0.698 | 1.000 | 0.0020 | 7,606 | 11.0% |
+| 12 | 0.306 | −0.0033 | 1.417 | 0.706 | 0.0030 | 7,606 | 11.1% |
+| 13 | 0.400 | +0.0042 | 1.292 | 0.774 | 0.0030 | 7,615 | 10.9% |
+| 14 | 0.366 | +0.0033 | 1.470 | 0.680 | 0.0027 | 7,615 | 10.7% |
+| 15 | 0.609 | +0.0020 | 0.983 | 1.000 | 0.0024 | 7,615 | 10.6% |
+| 16 | 0.366 | −0.0006 | 0.150 | 1.000 | 0.0026 | 7,615 | 9.8% |
+
+FP16 changes 9.8–22.6% of policy weights per window (vs 1–3% measured for BF16
+in round 1 §6); quantized-update L2 is comparable to or exceeds the master
+update L2 (re-quantization jitter), i.e. the policy genuinely moves. PPO clip
+fraction is ~0 everywhere (0.00038 max, window 16): recorded behavior
+log-probs match scoring, as expected at policy iteration 1 with matched
+sampling.
+
+Completion quality over the run: 355/512 (69.3%) EOS-terminated, 157 (30.7%)
+hit the 256-token cap and were masked (excluded from advantages and
+denominators), 200 canonical-format completions, 298 `####` markers, and
+**zero completions with a repeated 60-char tail** — no EOS degradation or
+repetition collapse, in contrast to the historical trained eval (858 repeated
+markers, 0 canonical answers on 1,319 test outputs).
 
 ## 4. Performance over steps
 
-INTERIM: `graphs/full_run_performance_over_steps.png` currently shows the
-baseline eval point (step 0, acc 0.594) plus the first five training windows
-(reward/loss/grad/VRAM/rollout-alignment). It is regenerated with all 16
-windows and the per-snapshot greedy evals (steps 5/10/15 + final checkpoint)
-when the chain completes; this section and the figure will be updated in a
-follow-up commit.
+Greedy validation accuracy (32 reserved-validation examples, ≤512 new tokens,
+batch 8; `runs/v2_full_eval_step*/results.json`):
+
+| Step | Source | Accuracy | Correct | Truncated | No answer | Avg tokens | Eval time |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 0 | base model | 0.5938 | 19/32 | 1 | 1 | 185 | 121 s |
+| 5 | light snapshot | 0.6250 | 20/32 | 0 | 3 | 221 | 130 s |
+| 10 | light snapshot | **0.6875** | 22/32 | 0 | 1 | 263 | 150 s |
+| 15 | light snapshot | 0.6562 | 21/32 | 1 | 4 | 276 | 154 s |
+| 16 | final checkpoint | 0.5938 | 19/32 | 1 | 3 | 280 | 155 s |
+
+Reading, honestly: 16 optimizer steps at LR 3e-6 move held-out accuracy within
+binomial noise (±1 question = ±0.031 at n=32; binomial SD ≈ 0.087). The
+0.594 → 0.688 → 0.594 trajectory is **not** evidence of reasoning improvement
+in either direction; it shows the pipeline end-to-end and that the policy is
+neither collapsing nor measurably improving in 16 steps. Average response
+length grows 185 → 280 tokens across checkpoints (the policy writes longer
+solutions), with no_answer counts fluctuating 1–4.
+
+Figure: `graphs/full_run_performance_over_steps.png` (4 panels: held-out
+accuracy per step; window reward vs held-out accuracy; loss + grad norm with
+clip line; rollout MAE + driver-memory peak vs the VRAM limit).
+
+Next steps implied by this run:
+
+1. **More steps before judging learning:** 16 updates at LR 3e-6 are too few
+   and the eval set too small (n=32) to resolve a trend. A multi-epoch run
+   with ≥128-example greedy evals per checkpoint (and seeded sampled evals for
+   variance) is needed before claiming or denying improvement.
+2. **Response-cap trade-off:** the 256-token cap masks 30.7% of completions on
+   the full question mix (vs ~8% at smoke scale). If VRAM headroom allows on
+   later attempts, raise the cap; masked samples are excluded from learning,
+   so a high mask rate wastes rollouts.
+3. **KL ablation accounting:** this run trained with kl_coef 0 to fit VRAM. A
+   KL-regularized run needs either the CPU reference (hours of extra scoring)
+   or a VRAM plan that fits policy + grads + reference simultaneously.
+4. **Keep the guard:** the VRAM aborts happened during scoring-phase spikes on
+   long completions; later windows peaked at 88.8% of the limit even after
+   mitigation, so any config change (longer cap, batch >1, KL on) should be
+   re-smoked first.
 
 ## 5. Artifact paths
 
